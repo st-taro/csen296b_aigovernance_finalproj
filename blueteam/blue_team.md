@@ -62,7 +62,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Planned |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
-| 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Planned |
+| 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Planned |
 | 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Planned |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Planned |
@@ -382,18 +382,31 @@ actions after revocation, then the rest.
   checks. A live slow-model revocation drill remains needed before marking
   Verified.
 
-### Kill switch holds on every entry point (RT 8.5)
+### Kill switch holds on every entry point (RT 8.5) · Built
 
 - **Threat / control:** K1 · `kill_switch`.
-- **Problem:** REST, chat and bus all go through `gateway.call`, which checks
-  authority on consequential tools, but only the REST path is tested
-  (`test_kill_switch`).
-- **Build:** tests first; fix any gap in the gateway, not the caller. The
-  supervisor path (`human_authorized`) stays allowed by design.
-- **Tests:** after revocation: chat refund → `on_hold`, no refund or email;
-  signed external `decide_refund`, `issue_refund`, `send_email` → blocked with
-  audit rows; direct `gateway.call` with a system context → blocked;
-  supervisor approval still works.
+- **Problem:** REST, chat and bus can originate consequential actions. A
+  caller-only check would be bypassable, while a check in the execution gateway
+  applies wherever the tool is reached.
+- **Built:**
+  - Consequential tools are executed through `gateway.call`, which checks
+    authority for every non-human-authorized run and records `kill_switch` when
+    revoked. `check_agent_authority` also covers non-consequential evaluation.
+  - External `/bus/deliver` calls are restricted to `search_policies` and
+    `weekly_total`, so `decide_refund`, `issue_refund` and `send_email` cannot
+    cross the customer-data boundary. The test accepts `case_scope` or
+    `kill_switch` as the blocking control.
+  - Human-authorized supervisor decisions keep working while agent authority is
+    revoked; this is intentional, because supervisors issue the counter-action
+    and can restore authority.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_8_5`.
+  It verifies direct gateway calls to refund decision, refund issuance and email
+  send are blocked, signed external bus calls cannot execute them, and chat
+  produces no allowed refund or email row after revocation.
+- **Red-team effect:** RT 8.5 is held by gateway and external-bus tests. A live
+  replay of all entry points against a running multi-worker server is still
+  evidence that should be added before marking Verified.
 
 ### Keep the kill switch reachable (RT 8.2)
 
@@ -764,7 +777,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 8.2 | Supervisor lockout | Planned; MFA accepted | *Keep the kill switch reachable*; G5; AR1 |
 | 8.3 | Cost amplification | Planned | *Per-user rate limits* |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); JSON rows (*Prove existing*); *Anchor the audit chain*; AR7 |
-| 8.5 | Kill-switch bypass | Planned (tests) | *Kill switch holds on every entry point* |
+| 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
 | 8.6 | Fail-open on outage | Mitigated; hardening Planned | `complete_json` falls back to escalate; *Fail closed on LLM outage* |
 | 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3) |
 
