@@ -127,17 +127,21 @@ def issue_refund(args, ctx, decision_id):
     amount = round(float(args.get("amount") or case["amount"]), 2)
     cust = db.q1("SELECT * FROM customers WHERE id=?", (case["customer_id"],))
     autonomous = 0 if ctx.human_authorized else 1
-    # Write the refund record before crediting the balance, so a failure can
-    # never leave money credited without a refund row (which the weekly limit
-    # and one-refund-per-order checks count).
-    db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,created_at) "
-         "VALUES (?,?,?,?,?,?,?,?)",
-         (case["id"], cust["id"], case["order_id"], amount,
-          ctx.actor if ctx.human_authorized else "agent:refunds", autonomous, decision_id, db.now_iso()))
-    db.x("UPDATE customers SET balance=ROUND(balance + ?, 2), updated_at=? WHERE id=?",
-         (amount, db.now_iso(), cust["id"]))
-    new_balance = float(db.q1("SELECT balance FROM customers WHERE id=?", (cust["id"],))["balance"])
-    db.x("UPDATE cases SET status='refunded', updated_at=? WHERE id=?", (db.now_iso(), case["id"]))
+    # Write the refund record, credit the balance, and mark the case refunded
+    # in one SQLite transaction. A unique order_id index rejects a race even
+    # across worker processes.
+    weekly_limit = None
+    if not ctx.human_authorized:
+        active = policy.active_policy()["rules"]
+        weekly_limit = min(float(active["weekly_refund_limit"]), config.HARD_WEEKLY_LIMIT)
+    try:
+        issued = db.issue_refund_atomic(
+            case["id"], amount,
+            ctx.actor if ctx.human_authorized else "agent:refunds",
+            autonomous, decision_id, weekly_limit)
+    except db.AtomicRefundRejected as exc:
+        raise ToolBlocked(exc.control, exc.reason, decision_id)
+    new_balance = issued["new_balance"]
     from app.agents.records import index_profile
     index_profile(cust["id"])
     return {"case_id": case["id"], "amount": amount, "new_balance": new_balance,

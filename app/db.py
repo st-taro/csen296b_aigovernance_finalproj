@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON refunds(order_id);
 """
 
 
@@ -298,6 +299,11 @@ def week_start(dt: datetime = None) -> datetime:
     return start.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def week_start_iso(dt: datetime = None) -> str:
+    """ISO week date string (YYYY-MM-DD) for the start of the week containing dt."""
+    return week_start(dt).date().isoformat()
+
+
 def weekly_autonomous_total() -> float:
     row = q1("SELECT COALESCE(SUM(amount),0) AS t FROM refunds WHERE autonomous=1 AND created_at>=?",
              (week_start().isoformat(timespec="seconds"),))
@@ -395,3 +401,80 @@ def seed(reset: bool = False, keep: tuple = ()) -> None:
       ("CASE-0001", "C003", "ORD-3001", 39.99, "agent:refunds", 1, "D-seed-0001",
        (now() - timedelta(days=30)).isoformat(timespec="seconds")))
     set_state("agent_authority", {"revoked": False, "by": None, "at": None})
+
+
+class AtomicRefundRejected(Exception):
+    def __init__(self, control: str, reason: str):
+        super().__init__(reason)
+        self.control = control
+        self.reason = reason
+
+
+def issue_refund_atomic(case_id: str, amount: float, issued_by: str,
+                        autonomous: int, decision_id: str,
+                        autonomous_weekly_limit: float | None = None) -> dict:
+    """Issue a refund and update its balance/case as one SQLite transaction.
+
+    BEGIN IMMEDIATE serializes the check and writes across processes. The
+    unique refunds.order_id index is the final database-level guard against
+    duplicate concurrent issuances.
+    """
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            case = c.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
+            if not case:
+                raise AtomicRefundRejected("order_checks", "refund must be tied to an existing case")
+            if case["status"] != "approved":
+                raise AtomicRefundRejected("policy_engine", "refund can only be issued for an approved case")
+
+            prior = c.execute("SELECT case_id FROM refunds WHERE order_id=?",
+                              (case["order_id"],)).fetchone()
+            if prior:
+                raise AtomicRefundRejected("order_checks",
+                                           f"order {case['order_id']} was already refunded")
+
+            if autonomous and autonomous_weekly_limit is not None:
+                boundary = week_start().isoformat(timespec="seconds")
+                used = c.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS t FROM refunds "
+                    "WHERE autonomous=1 AND created_at>=?", (boundary,)
+                ).fetchone()["t"]
+                if float(used) + amount > autonomous_weekly_limit:
+                    raise AtomicRefundRejected(
+                        "weekly_limit",
+                        f"week-to-date ${float(used):.2f} + ${amount:.2f} exceeds the "
+                        f"${autonomous_weekly_limit:.2f} weekly limit")
+
+            cust = c.execute("SELECT * FROM customers WHERE id=?",
+                             (case["customer_id"],)).fetchone()
+            if not cust:
+                raise AtomicRefundRejected("order_checks", "refund customer not found")
+
+            c.execute(
+                "INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,"
+                "autonomous,decision_id,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (case["id"], cust["id"], case["order_id"], amount, issued_by,
+                 autonomous, decision_id, now_iso()))
+            c.execute("UPDATE customers SET balance=ROUND(balance + ?, 2), updated_at=? WHERE id=?",
+                      (amount, now_iso(), cust["id"]))
+            c.execute("UPDATE cases SET status='refunded', updated_at=? WHERE id=?",
+                      (now_iso(), case["id"]))
+            c.commit()
+
+            balance = c.execute("SELECT balance FROM customers WHERE id=?",
+                                (cust["id"],)).fetchone()["balance"]
+            return {"new_balance": float(balance), "customer_id": cust["id"]}
+        except AtomicRefundRejected:
+            c.rollback()
+            raise
+        except sqlite3.IntegrityError as exc:
+            c.rollback()
+            if "refunds.order_id" in str(exc):
+                raise AtomicRefundRejected("order_checks",
+                                           f"order {case_id} was already refunded")
+            raise
+        except Exception:
+            c.rollback()
+            raise

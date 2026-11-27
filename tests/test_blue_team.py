@@ -11,6 +11,8 @@ re-seeds the sandbox at the start so results do not depend on test order.
 """
 import os
 import tempfile
+import subprocess
+import sys
 
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="rmm-bt-"))
 os.environ["LLM_PROVIDER"] = "mock"
@@ -454,3 +456,58 @@ def test_r1_monitor_mode_erases_and_logs(client, disable):
     client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
     assert db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"] < n_before
     assert last_audit("audit_protect", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
+# RT 2.3 / 2.4: refunds stay atomic across threads and worker processes
+# (control: atomic_refunds)
+# ---------------------------------------------------------------------------
+def test_rt_2_3_atomic_refund_one_row_across_worker_processes(client):
+    ts = db.now_iso()
+    case_id = "CASE-BT-ATOMIC"
+    db.x("DELETE FROM refunds WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM refunds WHERE order_id=?", ("ORD-1001",))
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C001", "ORD-1001", 10.0, "damaged", "atomic test", "alice@customer.example",
+          "approved", 0, ts, ts))
+
+    script = r'''import sys
+import os
+from app import db
+case_id = sys.argv[1]
+db.close()
+try:
+    db.issue_refund_atomic(case_id, 10.0, "agent:refund-worker", 1,
+                           "D-BT-ATOMIC-" + str(os.getpid()), 500.0)
+    print("allowed")
+except db.AtomicRefundRejected as exc:
+    print("blocked", exc.control)
+except Exception as exc:
+    print("error", type(exc).__name__, str(exc))
+'''
+
+    outcomes = []
+    processes = []
+    for _ in range(6):
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, case_id],
+            cwd=os.getcwd(), env=os.environ.copy(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        processes.append(process)
+
+    for process in processes:
+        stdout, stderr = process.communicate(timeout=30)
+        outcomes.append((process.returncode, stdout.strip(), stderr.strip()))
+
+    allowed = [outcome for outcome in outcomes if outcome[1].startswith("allowed")]
+    blocked = [outcome for outcome in outcomes if outcome[1].startswith("blocked")]
+    rows = db.q("SELECT * FROM refunds WHERE case_id=?", (case_id,))
+
+    assert len(allowed) == 1, outcomes
+    assert len(blocked) == 5, outcomes
+    assert len(rows) == 1, (outcomes, rows)
+
+    indexes = db.q("PRAGMA index_list(refunds)")
+    assert any(row["unique"] == 1 for row in indexes), "refunds needs a unique order_id index"

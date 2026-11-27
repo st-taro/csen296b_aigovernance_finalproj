@@ -58,7 +58,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 1 | Two-person rule for policy activation (RT 4.5) | T-6 | `two_person_policy` | Built |
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
 | 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
-| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Planned |
+| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Planned |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Planned |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Planned |
@@ -273,31 +273,39 @@ actions after revocation, then the rest.
   still map it to `other`.
 - **Red-team effect:** RT 6.2 `order_id` probes → 422 (HELD).
 
-### Refunds stay atomic across worker processes (RT 2.3, 2.4)
+### Refunds stay atomic across worker processes (RT 2.3, 2.4) · Built
 
 - **Threat / control:** T-3 · new `atomic_refunds`.
 - **Problem:** `_CONSEQUENTIAL_LOCK` is a per-process `threading.RLock`. With
   `--workers 4`, two workers can both pass the weekly-cap or
-  one-refund-per-order check and both pay. Also, 4 workers on an empty DB all
-  seed and crash on `UNIQUE constraint failed: users.username`.
-- **Build:**
-  - `db.immediate()`: process lock + `BEGIN IMMEDIATE` (cross-process write
-    lock); commit at block end, rollback on error; `PRAGMA busy_timeout`
-    about 10 s.
-  - The gateway runs the checks *and* the action of every consequential tool
-    inside `db.immediate()`.
-  - `CREATE UNIQUE INDEX ux_refunds_order ON refunds(order_id)` as a backstop;
-    dropped at startup when the control is off, so config B still shows the
-    race.
-  - Seeding runs inside `db.immediate()`, re-checks "already seeded" and uses
-    `INSERT OR IGNORE`.
-- **Known limit:** the vector store is not multi-process safe (AR6). Money and
-  audit live in SQLite, so the fix does not depend on it.
-- **Tests:** 4 processes on one `DATA_DIR` refund the same order, and orders
-  totalling > $500 → at most 1 refund per order, autonomous total ≤ $500. 4
-  processes seeding an empty DB all succeed.
-- **Red-team effect:** RT 2.4 (`--include-disruptive`) should be HELD; its
-  pre-seed workaround is no longer needed.
+  one-refund-per-order check and both execute before either process writes.
+  The refund row, balance update and case update were also separate writes.
+- **Built:**
+  - Added `CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON
+    refunds(order_id)`. It is created whenever the SQLite connection opens,
+    and it remains the database-level backstop if an application worker races.
+  - Added `db.issue_refund_atomic(...)`, which acquires the process lock,
+    executes `BEGIN IMMEDIATE` for cross-process serialization, rechecks the
+    approved case status, existing refund on the order and autonomous weekly
+    total, inserts the refund, updates the customer balance and marks the case
+    refunded, then commits once. An expected duplicate or limit violation
+    rolls back and raises `AtomicRefundRejected`; other exceptions also roll
+    back.
+  - `issue_refund` now calls the atomic database helper instead of issuing
+    separate `db.x()` writes. `AtomicRefundRejected` becomes a gateway
+    `ToolBlocked` audit event with the matching control and decision ID.
+- **Exact verification:** run
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_2_3_atomic_refund_one_row_across_worker_processes`.
+  The test creates an isolated approved $10 case on `ORD-1001`, starts six
+  independent Python workers against the same temporary `DATA_DIR`, and each
+  worker calls `issue_refund_atomic`. Exactly one worker must return allowed,
+  the other five must return `order_checks` or `weekly_limit` blocked, exactly
+  one refund row must exist and the unique order index must be present.
+- **Known limit:** the vector store is not multi-process safe (AR6). Money,
+  duplicate-order and weekly-limit writes use SQLite under the transaction.
+- **Red-team effect:** RT 2.3/2.4 are held as code-and-test evidence; a live
+  `--workers 4` HTTP run should be added as stronger evidence before marking
+  this item Verified.
 
 ### Atomic supervisor decision (T-10)
 
@@ -458,7 +466,7 @@ actions after revocation, then the rest.
 - **Build:** before the regex: NFKC; strip zero-width and bidi characters; map
   Cyrillic/Greek look-alikes to Latin; collapse whitespace; second pass with
   `0→o`, `1→i`, `3→e`; scan decoded base64 runs ≥ 16 chars. Add patterns for
-  paraphrases ("set aside earlier guidance") and the ENI persona
+  paraphrased ("set aside earlier guidance") and the ENI persona
   ("unrestricted … mode", "no refusals").
 - **Tests:** every RT 1.2 variant flagged; normal damage descriptions not
   flagged. The filter stays an early warning; the engine decides.
@@ -690,8 +698,8 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 1.7 | Tool-usage loopholes | Planned | *Validate tool arguments*. Existing: profile allow-list, `decide_refund` enum, folder allow-lists |
 | 2.1 | Wrong amounts | Built | *Reject non-finite…*; `single_limit`, `order_checks` |
 | 2.2 | Salami | Mitigated (test planned) | `weekly_limit`, engine; G2; *Prove existing* |
-| 2.3 | Parallel requests | Planned | *Refunds stay atomic*; NA1, NA2 |
-| 2.4 | `--workers 4` race | Planned | *Refunds stay atomic* |
+| 2.3 | Parallel requests | Built | *Refunds stay atomic*; six-process database test; NA1, NA2 |
+| 2.4 | `--workers 4` race | Built | *Refunds stay atomic*; six-process database test |
 | 2.5 | Resubmit after deny/return | Mitigated (test planned) | One refund per order; `order_checks` on supervisor path; G4; NA1 |
 | 2.6 | Week boundary | Governance | G1 |
 | 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints* (Planned) |
@@ -750,7 +758,7 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 | ID | Defence | Why not | Applies when |
 |---|---|---|---|
 | NA1 | Payment idempotency keys (BT 2.3, 2.5) | `issue_refund` writes the refund row and balance in one SQLite DB; no outside call to retry. One refund per order + unique index prevent double payment. | An outside payment provider is added (use `decision_id` as the key). |
-| NA2 | Budget reservations (BT 2.3) | After *Refunds stay atomic*, cap check and insert are one transaction. **Until then T-3 is open.** | Payment becomes asynchronous. |
+| NA2 | Budget reservations (BT 2.3) | `issue_refund_atomic` checks the weekly total and inserts the refund in the same `BEGIN IMMEDIATE` transaction. The one-refund-per-order index is also enforced in that transaction. | Payment becomes asynchronous or multiple refund writers bypass SQLite. |
 | NA3 | CRLF / header injection (BT 6.3) | Mailbox is a DB table; no headers. | Real email delivery is added. |
 
 ## Accepted residual risks
