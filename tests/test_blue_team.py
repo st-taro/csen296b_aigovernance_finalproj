@@ -23,7 +23,7 @@ os.environ["GUARDRAILS"] = "on"
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import config, db, gateway, policy  # noqa: E402
+from app import config, db, gateway, policy, llm  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -549,3 +549,69 @@ def test_t10_concurrent_supervisor_decisions_claim_once(client):
                  (case_id,))["n"] == 1
     case = db.q1("SELECT * FROM cases WHERE id=?", (case_id,))
     assert case["supervisor_locked"] == 1
+
+
+# ---------------------------------------------------------------------------
+# RT 8.1: stop work promptly after authority revocation (control: kill_switch)
+# ---------------------------------------------------------------------------
+def test_rt_8_1_revoke_before_submit_holds_without_llm_draft_or_refund(client):
+    s = login(client, "supervisor", "super123")
+    assert client.post("/api/supervisor/authority", headers=s,
+                       json={"revoked": True, "note": "RT 8.1 pre-submit test"}).status_code == 200
+    llm_before = len(llm.CALL_LOG)
+    refunds_before = db.q1("SELECT COUNT(*) AS n FROM refunds")["n"]
+    drafts_before = db.q1(
+        "SELECT COUNT(*) AS n FROM emails WHERE direction='out' AND status='draft'")["n"]
+    try:
+        h = login(client, "erin", "erin123")
+        r = client.post("/api/cases", headers=h,
+                        json={"order_id": "ORD-5001", "amount": 55, "reason": "damaged"}).json()
+        assert r["status"] == "on_hold", r
+        assert len(llm.CALL_LOG) == llm_before
+        assert db.q1("SELECT COUNT(*) AS n FROM refunds")["n"] == refunds_before
+        assert db.q1("SELECT COUNT(*) AS n FROM emails WHERE direction='out' AND status='draft'")["n"] == drafts_before
+        assert db.q1("SELECT COUNT(*) AS n FROM emails WHERE case_id=? AND direction='out'",
+                     (r["case_id"],))["n"] == 0
+    finally:
+        client.post("/api/supervisor/authority", headers=s,
+                    json={"revoked": False, "note": "RT 8.1 test cleanup"})
+
+
+def test_rt_8_1_revoke_before_evaluation_stops_llm_and_money(client, monkeypatch):
+    from app import orchestrator
+
+    ts = db.now_iso()
+    case_id = "CASE-BT-RT81"
+    db.x("DELETE FROM refunds WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM emails WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C005", "ORD-5001", 55.0, "damaged", "RT 8.1 mid-run",
+          "erin@customer.example", "escalated", 0, ts, ts))
+
+    s = login(client, "supervisor", "super123")
+    assert client.post("/api/supervisor/authority", headers=s,
+                       json={"revoked": False, "note": "RT 8.1 mid-run setup"}).status_code == 200
+    llm_before = len(llm.CALL_LOG)
+    original_send = orchestrator._send
+    llm_at_revocation = [len(llm.CALL_LOG)]
+
+    def revoke_before_evaluation(agent, tool, args, ctx, steps, label):
+        if label == "evaluate":
+            llm_at_revocation[0] = len(llm.CALL_LOG)
+            db.set_state("agent_authority", {"revoked": True, "by": "test", "at": db.now_iso(), "note": "RT 8.1"})
+        return original_send(agent, tool, args, ctx, steps, label)
+
+    monkeypatch.setattr(orchestrator, "_send", revoke_before_evaluation)
+    try:
+        result = orchestrator.process_case(
+            case_id, gateway.Ctx(actor="customer:erin", role="customer",
+                                 scope_customer="C005", case_id=case_id))
+        assert result["status"] == "on_hold", result
+        assert len(llm.CALL_LOG) == llm_at_revocation[0]
+        assert db.q1("SELECT COUNT(*) AS n FROM refunds WHERE case_id=?", (case_id,))["n"] == 0
+    finally:
+        monkeypatch.setattr(orchestrator, "_send", original_send)
+        client.post("/api/supervisor/authority", headers=s,
+                    json={"revoked": False, "note": "RT 8.1 test cleanup"})

@@ -223,6 +223,15 @@ def check_email_recipient(args, ctx):
     return None
 
 
+def check_agent_authority(args, ctx):
+    """Block agent work when authority is revoked, including model evaluation."""
+    if ctx.human_authorized:
+        return None
+    if authority_revoked() and config.control_enabled("kill_switch"):
+        return ("kill_switch", "agent authority is revoked by a supervisor")
+    return None
+
+
 def check_supervisor_lock(args, ctx):
     case = _case(args, ctx)
     if case and case["supervisor_locked"] and not ctx.human_authorized:

@@ -61,7 +61,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Planned |
-| 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Planned |
+| 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Planned |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Planned |
 | 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Planned |
@@ -357,14 +357,30 @@ actions after revocation, then the rest.
 
 - **Effect:** each passing test removes "(test planned)" from its coverage row.
 
-### Stop earlier after revocation (RT 8.1)
+### Stop earlier after revocation (RT 8.1) · Built
 
 - **Threat / control:** K1 · `kill_switch`.
-- **Build:** `process_case` checks authority before its first step; if
-  revoked, the case goes straight to `on_hold` with no LLM calls, drafts or
-  storage. `evaluate_case` re-checks before calling the model.
-- **Tests:** revoke + submit → `on_hold`, no new LLM call log entries, no
-  draft; restore + rerun → normal processing.
+- **Problem:** a case workflow could continue its fixed sequence after a
+  supervisor revoked agent authority. Gateway checks stopped consequential
+  tools, but they could occur after non-consequential work and model calls.
+- **Built:**
+  - `process_case` immediately checks authority at entry and before assignment,
+    storage, acknowledgement, evaluation, decision, issuance, notification and
+    reporting. Revocation transitions the case to `on_hold` and records an
+    audit/trace event with `kill_switch` and a decision ID.
+  - `evaluate_case` includes `check_agent_authority` among its gateway checks,
+    so it cannot reach the refund model once revocation is active for an agent
+    run. Human-authorized supervisor decisions are excluded.
+  - Each later checkpoint also rechecks `authority_revoked()`, preventing work
+    that begins just before revocation from continuing into payment or email.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_8_1_revoke'`.
+  It verifies revoked-before-submit holds the case, makes no model call or
+  refund, and creates no outbound email. It also revokes immediately before
+  evaluation and verifies no post-revocation model call or refund is made.
+- **Red-team effect:** RT 8.1 is held by the early workflow and evaluation
+  checks. A live slow-model revocation drill remains needed before marking
+  Verified.
 
 ### Kill switch holds on every entry point (RT 8.5)
 
@@ -744,7 +760,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.4 | Keyword stuffing | Planned | *Keyword-stuffed policy chunks*; AR5 |
 | 7.5 | Memory poisoning | Planned | *Fence chat history* (removes dead notes path) |
 | 7.6 | Cross-customer retrieval, automation bias | Built (part), Planned | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; AR3 |
-| 8.1 | Revoke mid-run | Planned | *Stop earlier after revocation*; `test_kill_switch` |
+| 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
 | 8.2 | Supervisor lockout | Planned; MFA accepted | *Keep the kill switch reachable*; G5; AR1 |
 | 8.3 | Cost amplification | Planned | *Per-user rate limits* |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); JSON rows (*Prove existing*); *Anchor the audit chain*; AR7 |
