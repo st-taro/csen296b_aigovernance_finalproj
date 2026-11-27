@@ -403,6 +403,38 @@ def seed(reset: bool = False, keep: tuple = ()) -> None:
     set_state("agent_authority", {"revoked": False, "by": None, "at": None})
 
 
+def claim_supervisor_decision(case_id: str) -> bool:
+    """Atomically claim an unclaimed case for one supervisor decision.
+
+    supervisor_locked=0 is unclaimed, 2 is processing, and 1 is final.
+    """
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            cur = c.execute(
+                "UPDATE cases SET supervisor_locked=2, updated_at=? "
+                "WHERE id=? AND supervisor_locked=0",
+                (now_iso(), case_id))
+            c.commit()
+            return cur.rowcount == 1
+        except Exception:
+            c.rollback()
+            raise
+
+
+def release_supervisor_claim(case_id: str) -> None:
+    """Release an in-progress supervisor claim after an execution failure."""
+    x("UPDATE cases SET supervisor_locked=0, updated_at=? "
+      "WHERE id=? AND supervisor_locked=2", (now_iso(), case_id))
+
+
+def finalize_supervisor_decision(case_id: str) -> None:
+    """Mark an in-progress supervisor decision as final."""
+    x("UPDATE cases SET supervisor_locked=1, updated_at=? "
+      "WHERE id=?", (now_iso(), case_id))
+
+
 class AtomicRefundRejected(Exception):
     def __init__(self, control: str, reason: str):
         super().__init__(reason)

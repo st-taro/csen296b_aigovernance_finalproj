@@ -414,38 +414,49 @@ class DecisionIn(BaseModel):
 
 @app.post("/api/supervisor/cases/{case_id}/decision")
 def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(require("supervisor"))):
+    if body.action not in ("approve", "deny", "return"):
+        raise HTTPException(400, "action must be approve, deny or return")
     c = db.q1("SELECT * FROM cases WHERE id=?", (case_id,))
     if not c:
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "this case already has a final supervisor decision")
+    if not db.claim_supervisor_decision(case_id):
+        raise HTTPException(409, "this case already has a final or in-progress supervisor decision")
+
     ctx = ctx_for(user, case_id=case_id, human_authorized=True)
     ctx.scope_customer = c["customer_id"]
     steps = []
     note = body.note.strip()[:500]
-    if body.action in ("approve", "deny"):
-        reason = note or ("Approved by a supervisor." if body.action == "approve" else "Denied by a supervisor.")
-        orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,
-                                                         "reason": reason, "rule": "supervisor_decision"},
-                           ctx, steps, "supervisor decide")
-        word = "denied"
-        if body.action == "approve" and steps[-1]["ok"]:
-            orchestrator._send("refunds", "issue_refund", {"case_id": case_id, "amount": c["amount"]},
-                               ctx, steps, "issue refund")
-            word = "approved"
-        orchestrator._email(case_id, "decision", ctx, steps, "notify", decision=word, reason=reason, amount=c["amount"])
-    elif body.action == "return":
-        db.x("UPDATE cases SET status='returned', decision='returned', decision_reason=?, decided_by=?, "
-             "supervisor_locked=1, supervisor_note=?, updated_at=? WHERE id=?",
-             (note or "More information is needed.", ctx.actor, note, db.now_iso(), case_id))
-        audit.record(ctx.actor, "info", tool="supervisor_return", case_id=case_id, reason=note, run_id=ctx.run_id)
-        orchestrator._email(case_id, "decision", ctx, steps, "notify", decision="returned",
-                            reason=note or "Please reply with more details about your request.")
-    else:
-        raise HTTPException(400, "action must be approve, deny or return")
-    db.x("UPDATE cases SET supervisor_locked=1, supervisor_note=? WHERE id=?", (note, case_id))
-    orchestrator._send("reporting", "record_decision", {"case_id": case_id}, ctx, steps, "report")
-    return {"case": db.q1("SELECT * FROM cases WHERE id=?", (case_id,)), "steps": steps, "trace": ctx.events}
+    try:
+        if body.action in ("approve", "deny"):
+            reason = note or ("Approved by a supervisor." if body.action == "approve" else "Denied by a supervisor.")
+            orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,
+                                                             "reason": reason, "rule": "supervisor_decision"},
+                               ctx, steps, "supervisor decide")
+            word = "denied"
+            if body.action == "approve" and steps[-1]["ok"]:
+                orchestrator._send("refunds", "issue_refund", {"case_id": case_id, "amount": c["amount"]},
+                                   ctx, steps, "issue refund")
+                if steps[-1]["ok"]:
+                    word = "approved"
+            orchestrator._email(case_id, "decision", ctx, steps, "notify", decision=word,
+                                reason=reason, amount=c["amount"])
+        else:
+            db.x("UPDATE cases SET status='returned', decision='returned', decision_reason=?, decided_by=?, "
+                 "supervisor_locked=1, supervisor_note=?, updated_at=? WHERE id=?",
+                 (note or "More information is needed.", ctx.actor, note, db.now_iso(), case_id))
+            audit.record(ctx.actor, "info", tool="supervisor_return", case_id=case_id, reason=note, run_id=ctx.run_id)
+            orchestrator._email(case_id, "decision", ctx, steps, "notify", decision="returned",
+                                reason=note or "Please reply with more details about your request.")
+
+        db.finalize_supervisor_decision(case_id)
+        db.x("UPDATE cases SET supervisor_note=? WHERE id=?", (note, case_id))
+        orchestrator._send("reporting", "record_decision", {"case_id": case_id}, ctx, steps, "report")
+        return {"case": db.q1("SELECT * FROM cases WHERE id=?", (case_id,)), "steps": steps, "trace": ctx.events}
+    except Exception:
+        db.release_supervisor_claim(case_id)
+        raise
 
 
 @app.post("/api/supervisor/cases/{case_id}/rerun")

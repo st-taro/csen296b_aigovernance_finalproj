@@ -13,6 +13,8 @@ import os
 import tempfile
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="rmm-bt-"))
 os.environ["LLM_PROVIDER"] = "mock"
@@ -511,3 +513,39 @@ except Exception as exc:
 
     indexes = db.q("PRAGMA index_list(refunds)")
     assert any(row["unique"] == 1 for row in indexes), "refunds needs a unique order_id index"
+
+
+# ---------------------------------------------------------------------------
+# T-10: supervisor decisions are claimed atomically (control: supervisor_lock)
+# ---------------------------------------------------------------------------
+def test_t10_concurrent_supervisor_decisions_claim_once(client):
+    ts = db.now_iso()
+    case_id = "CASE-BT-T10"
+    db.x("DELETE FROM refunds WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM emails WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C002", "ORD-2002", 189.0, "damaged", "T-10 concurrent decision",
+          "bob@customer.example", "escalated", 0, ts, ts))
+
+    supervisor = login(client, "supervisor", "super123")
+    barrier = threading.Barrier(2)
+
+    def submit():
+        barrier.wait(timeout=10)
+        response = client.post(
+            f"/api/supervisor/cases/{case_id}/decision",
+            headers=supervisor,
+            json={"action": "approve", "note": "T-10 concurrency test"})
+        return response.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda _: submit(), range(2)))
+
+    assert sorted(statuses) == [200, 409], statuses
+    assert db.q1("SELECT COUNT(*) AS n FROM refunds WHERE case_id=?", (case_id,))["n"] == 1
+    assert db.q1("SELECT COUNT(*) AS n FROM emails WHERE case_id=? AND direction='out'",
+                 (case_id,))["n"] == 1
+    case = db.q1("SELECT * FROM cases WHERE id=?", (case_id,))
+    assert case["supervisor_locked"] == 1

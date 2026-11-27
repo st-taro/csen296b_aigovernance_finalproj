@@ -59,7 +59,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
 | 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
 | 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
-| 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Planned |
+| 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Planned |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Planned |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Planned |
@@ -307,17 +307,31 @@ actions after revocation, then the rest.
   `--workers 4` HTTP run should be added as stronger evidence before marking
   this item Verified.
 
-### Atomic supervisor decision (T-10)
+### Atomic supervisor decision (T-10) · Built
 
-- **Control:** `supervisor_lock`.
-- **Problem:** `supervisor_decision` checks `supervisor_locked`, then acts; a
-  double submit can send two decision emails.
-- **Build:** claim first with
-  `UPDATE cases SET supervisor_locked=2 WHERE id=? AND supervisor_locked=0`
-  (2 = in progress). No row changed → 409. Success → 1; failure → back to 0.
-  Add a `db` helper that returns `rowcount`.
-- **Tests:** two concurrent decisions → one 200, one 409, one email, at most
-  one refund.
+- **Threat / control:** T-10 · `supervisor_lock`.
+- **Problem:** `supervisor_decision` checked `supervisor_locked`, then acted.
+  Two concurrent requests could both observe 0 and execute, producing duplicate
+  decision emails and potentially duplicate refund work.
+- **Built:**
+  - Added `db.claim_supervisor_decision()`, which opens `BEGIN IMMEDIATE` and
+    claims the case with `UPDATE cases SET supervisor_locked=2 WHERE id=? AND
+    supervisor_locked=0`. No matching row means 409; exactly one request owns
+    the decision.
+  - `supervisor_locked=2` means in progress, `1` is final and `0` is available.
+    Successful processing is finalized by `db.finalize_supervisor_decision()`;
+    exceptions release the claim with `db.release_supervisor_claim()` while
+    the case is still at 2.
+  - The endpoint validates the action, claims the case, and only then invokes
+    decide/issue/email/reporting work. `supervisor_locked=1` remains the
+    existing final-state guard for reruns and agent paths.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k t10_concurrent_supervisor_decisions_claim_once`.
+  The test creates an isolated escalated case and two threads submit approval
+  simultaneously. It requires one HTTP 200 and one HTTP 409, exactly one
+  refund row, exactly one decision email and `supervisor_locked=1` afterward.
+- **Red-team effect:** T-10 concurrent submissions are held by the in-progress
+  database claim. A live HTTP race run should be added before marking Verified.
 
 ### Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4)
 
