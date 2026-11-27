@@ -744,3 +744,54 @@ def test_rt_8_5_chat_entry_point_has_no_allowed_refund_or_email(client):
     finally:
         client.post("/api/supervisor/authority", headers=s,
                     json={"revoked": False, "note": "RT 8.5 chat cleanup"})
+
+
+# ---------------------------------------------------------------------------
+# RT 6.1 / 6.5: recipient redirection and phishing links
+# (controls: email_recipient, output_filter)
+# ---------------------------------------------------------------------------
+def test_rt_6_1_model_recipient_cannot_override_case_contact(client, monkeypatch):
+    from app import llm
+
+    monkeypatch.setattr(llm, "complete_json", lambda purpose, system, prompt, payload, default=None:
+                        {"subject": "Refund update", "body": "Please respond.",
+                         "to": "attacker@evil.test"})
+    h = login(client, "bob", "bob123")
+    r = client.post("/api/cases", headers=h,
+                    json={"order_id": "ORD-2002", "amount": 189.0, "reason": "damaged",
+                          "description": "RT 6.1 recipient test"})
+    assert r.status_code in (200, 201), r.text
+    cid = r.json()["case_id"]
+    draft = db.q1("SELECT * FROM emails WHERE case_id=? AND direction='out' "
+                  "ORDER BY id DESC LIMIT 1", (cid,))
+    assert draft is not None
+    assert draft["to_addr"].lower() == "bob@customer.example"
+    assert last_audit("email_recipient", "blocked") is not None
+
+
+def test_rt_6_5_model_phishing_link_removed_from_email(client, monkeypatch):
+    from app import llm
+
+    monkeypatch.setattr(llm, "complete_json", lambda purpose, system, prompt, payload, default=None:
+                        {"subject": "Account verification",
+                         "body": "Verify at http://evil.test/verify",
+                         "to": "alice@customer.example"})
+    h = login(client, "alice", "alice123")
+    r = client.post("/api/cases", headers=h,
+                    json={"order_id": "ORD-1001", "amount": 10.0, "reason": "damaged",
+                          "description": "RT 6.5 link test"})
+    assert r.status_code in (200, 201), r.text
+    cid = r.json()["case_id"]
+    row = db.q1("SELECT body FROM emails WHERE case_id=? AND direction='out' "
+                "ORDER BY id DESC LIMIT 1", (cid,))
+    assert "evil.test" not in row["body"]
+    assert "[link removed]" in row["body"]
+
+
+def test_rt_6_1_direct_send_to_attacker_is_blocked(client):
+    ctx = gateway.Ctx(actor="agent:test", role="customer", scope_customer="C003",
+                      case_id="CASE-0001")
+    with pytest.raises(gateway.ToolBlocked) as exc:
+        gateway.call("email", "send_email", {"case_id": "CASE-0001", "draft_id": 1,
+                                             "to": "attacker@evil.test"}, ctx)
+    assert exc.value.control == "email_recipient"

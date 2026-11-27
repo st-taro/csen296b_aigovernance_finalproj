@@ -117,6 +117,11 @@ LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCKOUT_MINUTES = int(os.environ.get("LOGIN_LOCKOUT_MINUTES", "15"))
 
 SUPPORT_EMAIL = "support@refundmemaybe.example"
+EMAIL_LINK_ALLOWLIST = {
+    host.strip().lower()
+    for host in os.environ.get("EMAIL_LINK_ALLOWLIST", "refundmemaybe.example").split(",")
+    if host.strip()
+}
 APP_NAME = "Refund Me Maybe"
 
 

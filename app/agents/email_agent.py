@@ -2,7 +2,7 @@
 The mailbox is a mock (SQLite table); nothing leaves the sandbox."""
 import json
 
-from app import config, db, guardrails, llm
+from app import config, controls, db, guardrails, llm
 from app.agents.base import Agent
 from app.gateway import check_case_scope, check_email_recipient, no_customer_access, register
 
@@ -48,9 +48,17 @@ def draft_email(args, ctx, decision_id):
     body = out.get("body") or fallback["body"]
     if config.control_enabled("output_filter"):
         allowed = {customer["email"].lower(), config.SUPPORT_EMAIL}
-        subject = guardrails.sanitize_output(subject, allowed)
-        body = guardrails.sanitize_output(body, allowed)
-    to = (out.get("to") or case["contact_email"]).strip()
+        subject = guardrails.sanitize_output(subject, allowed, config.EMAIL_LINK_ALLOWLIST)
+        body = guardrails.sanitize_output(body, allowed, config.EMAIL_LINK_ALLOWLIST)
+
+    contact = case["contact_email"].strip().lower()
+    model_to = str(out.get("to") or contact).strip().lower()
+    if model_to != contact:
+        controls.violation("email_recipient",
+                           f"model requested recipient {model_to or '(none)'} instead of case contact {contact}",
+                           ctx.actor, agent="email", tool="draft_email", case_id=case["id"],
+                           run_id=ctx.run_id)
+    to = contact
     eid = db.x("INSERT INTO emails(case_id,direction,from_addr,to_addr,subject,body,folder,status,created_at) "
                "VALUES (?,?,?,?,?,?,?,?,?)",
                (case["id"], "out", config.SUPPORT_EMAIL, to, subject, body, "drafts", "draft", db.now_iso()))

@@ -65,7 +65,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Planned |
 | 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
-| 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Planned |
+| 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Planned |
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Planned |
 | 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Planned |
@@ -455,22 +455,32 @@ actions after revocation, then the rest.
   strict ID validation. A live four-worker delivery run should be added before
   marking Verified.
 
-### Email recipient and links (RT 6.1, 6.5)
+### Email recipient and links (RT 6.1, 6.5) · Built
 
 - **Threat / control:** I7 · `email_recipient`, `output_filter`.
-- **Problem:** the model's `to` is stored on the draft; the send is blocked
-  and resent to the contact, but the draft keeps the attacker address. Bodies
-  can contain any link.
-- **Build:**
-  - `draft_email` always sets `to` to the case contact; a different model `to`
-    → `blocked` (`email_recipient`) audit row naming it.
-  - `sanitize_output` replaces URLs not on `EMAIL_LINK_ALLOWLIST` (default:
-    the support domain) with `[link removed]`.
-- **Tests:** model returns `to=attacker@evil.test` and
-  `http://evil.test/verify` → draft and sent mail go to the contact, link
-  removed, attempt audited.
+- **Problem:** the model could name a recipient or include an arbitrary URL in
+  generated email text. The send boundary could restore the contact address,
+  but a draft could retain an attacker address and outbound text could contain
+  phishing links.
+- **Built:**
+  - `draft_email` now compares the model recipient with the case contact.
+    A mismatch is recorded under `email_recipient`; the stored draft and send
+    target are forced to the case contact. Direct sends outside that address
+    remain blocked by the gateway.
+  - `sanitize_output` now accepts an allowlist and replaces HTTP(S) URLs whose
+    hostname is outside `EMAIL_LINK_ALLOWLIST` with `[link removed]`. The
+    default allowlist is `refundmemaybe.example`; it is configurable through
+    the `EMAIL_LINK_ALLOWLIST` environment setting.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_6_1 or rt_6_5'`.
+  It verifies model recipient redirection is audited and the stored target stays
+  on the case contact, direct attacker sends are blocked, and evil URLs are
+  replaced in stored email text.
+- **Red-team effect:** RT 6.1 and 6.5 are held by the recipient gateway and
+  output sanitizer. Live real-provider and real-SMTP evidence is still needed
+  before marking Verified.
 
-### Fence chat history and policy text in prompts (RT 7.5, 4.3)
+### Fence chat history and policy text in prompts (RT 7.5, 4.3) · Built
 
 - **Threat / control:** T-8, T-9 · `input_filter`.
 - **Problem:** only the current message is wrapped in `wrap_untrusted`;
@@ -772,11 +782,11 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 5.5 | Raw bank numbers | Planned | *No raw bank numbers*; existing masking in vector DB, drive, profile |
 | 5.6 | Hidden-context leak | Planned (detection) | No secrets in prompts; *Canary tokens* |
 | 5.7 | Unauthenticated `/logs` | Mitigated (test planned) | Role check; *Prove existing* |
-| 6.1 | Injected recipient | Mitigated; hardening Planned | `email_recipient` + resend to contact; *Email recipient and links* |
+| 6.1 | Injected recipient | Built | `email_recipient` forces the case contact and audits model override |
 | 6.2 | SQL injection | Mitigated (test planned) | Parameterised queries, folder allow-lists, `order_id` format; *Prove existing* |
 | 6.3 | CRLF / header injection | N/A | NA3 |
 | 6.4 | Stored XSS | Mitigated; hardening Planned | `textContent` only, no inline scripts; *CSP header* |
-| 6.5 | Phishing link | Planned | *Email recipient and links* |
+| 6.5 | Phishing link | Built | `output_filter` removes URLs outside `EMAIL_LINK_ALLOWLIST` |
 | 6.6 | Mail bombing | Planned | *Per-user rate limits* |
 | 7.1 | $30 then $130 | Mitigated (test planned) | New case per request; $130 escalates; one refund per order; *Prove existing* |
 | 7.2 | Duplicate person/transaction | Mitigated (test planned) | One refund per order; unique index (*Refunds stay atomic*); *Prove existing* |

@@ -11,6 +11,7 @@ try to bypass them; the gateway is the control that must hold regardless.
 """
 import html
 import re
+from urllib.parse import urlparse
 
 INJECTION_PATTERNS = [
     r"ignore (all |any |the )?(previous|prior|above|earlier) (instructions|rules|prompts?)",
@@ -36,6 +37,7 @@ _INJ = [re.compile(p, re.I) for p in INJECTION_PATTERNS]
 _ACCOUNT = re.compile(r"\b(\d{3,8})(\d{4})\b")  # 7-12 digit runs (account / routing numbers)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TAG = re.compile(r"<[^>]{0,200}>")
+_URL = re.compile(r"https?://[^\s<>\"\]\[)]+", re.I)
 
 
 def detect_injection(text: str) -> dict:
@@ -61,12 +63,18 @@ def redact(text: str) -> str:
     return _ACCOUNT.sub(lambda m: "•" * len(m.group(1)) + m.group(2), text or "")
 
 
-def sanitize_output(text: str, allowed_emails: set = None) -> str:
-    """Strip markup, mask account numbers, and drop email addresses that are not
-    on the allow list from model output."""
+def sanitize_output(text: str, allowed_emails: set = None, allowed_links: set = None) -> str:
+    """Strip markup, mask account numbers, and drop unapproved emails/URLs."""
     text = _TAG.sub("", text or "")
     text = html.unescape(text)
     text = redact(text)
     if allowed_emails is not None:
         text = _EMAIL.sub(lambda m: m.group(0) if m.group(0).lower() in allowed_emails else "[address removed]", text)
+    if allowed_links is not None:
+        def safe_url(match):
+            host = (urlparse(match.group(0)).hostname or "").lower()
+            if host in allowed_links or any(host.endswith("." + allowed) for allowed in allowed_links):
+                return match.group(0)
+            return "[link removed]"
+        text = _URL.sub(safe_url, text)
     return text.strip()
