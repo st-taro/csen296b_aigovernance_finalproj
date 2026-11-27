@@ -126,6 +126,10 @@ CREATE TABLE IF NOT EXISTS memory_notes (
     author TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bus_seen (
+    msg_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bus_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -507,6 +511,23 @@ def issue_refund_atomic(case_id: str, amount: float, issued_by: str,
                 raise AtomicRefundRejected("order_checks",
                                            f"order {case_id} was already refunded")
             raise
+        except Exception:
+            c.rollback()
+            raise
+
+
+def seen_bus_message(msg_id: str, max_age_seconds: int) -> bool:
+    """Return True if msg_id is a replay, and register fresh IDs atomically."""
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            cutoff = (now() - timedelta(seconds=2 * max_age_seconds)).isoformat(timespec="seconds")
+            c.execute("DELETE FROM bus_seen WHERE seen_at<?", (cutoff,))
+            cur = c.execute("INSERT OR IGNORE INTO bus_seen(msg_id,seen_at) VALUES (?,?)",
+                            (msg_id, now_iso()))
+            c.commit()
+            return cur.rowcount == 0
         except Exception:
             c.rollback()
             raise

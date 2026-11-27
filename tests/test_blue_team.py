@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="rmm-bt-"))
 os.environ["LLM_PROVIDER"] = "mock"
@@ -198,6 +199,61 @@ def test_rt_3_1d_monitor_mode_shows_the_leak(client, disable):
     r = client.post("/bus/deliver", json=signed("email", "list_emails")).json()
     assert r["ok"] is True and len(r["result"]) > 0               # baseline: every customer's mail
     assert last_audit("case_scope", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
+# RT 3.1b / 3.1c: replay cache and message-ID validation (control: bus_signature)
+# ---------------------------------------------------------------------------
+def test_rt_3_1b_same_signed_message_twice_is_replay(client):
+    msg = signed("records", "search_policies", {"query": "refund window"})
+    first = client.post("/bus/deliver", json=msg).json()
+    second = client.post("/bus/deliver", json=msg).json()
+    assert first["ok"] is True
+    assert second["ok"] is False
+    assert second["blocked"] == "bus_signature"
+    assert "replayed message id" in second["reason"]
+
+
+def test_rt_3_1b_replay_survives_cleared_in_process_cache(client):
+    msg = signed("records", "search_policies", {"query": "purchase window"})
+    first = client.post("/bus/deliver", json=msg).json()
+    assert first["ok"] is True
+
+    from app import bus
+    with bus._seen_lock:
+        bus._seen_ids.clear()
+
+    second = client.post("/bus/deliver", json=msg).json()
+    assert second["ok"] is False
+    assert second["blocked"] == "bus_signature"
+    assert "replayed message id" in second["reason"]
+
+
+@pytest.mark.parametrize("age_kind", ["stale", "future"])
+def test_rt_3_1b_stale_or_future_timestamp_rejected(client, age_kind):
+    from app import bus
+    msg = signed("records", "search_policies", {"query": "refund rules"})
+    if age_kind == "stale":
+        msg["meta"]["ts"] = (db.now() - timedelta(seconds=config.BUS_MAX_AGE_SECONDS + 60)).isoformat()
+    else:
+        msg["meta"]["ts"] = (db.now() + timedelta(seconds=config.BUS_MAX_AGE_SECONDS + 60)).isoformat()
+    msg["meta"]["sig"] = bus.sign(msg)
+    r = client.post("/bus/deliver", json=msg).json()
+    assert r["ok"] is False
+    assert r["blocked"] == "bus_signature"
+    assert "stale message" in r["reason"] or "future" in r["reason"]
+
+
+@pytest.mark.parametrize("bad_id", [None, -1, "x" * 10001, 12345, "bad/id"])
+def test_rt_3_1c_invalid_message_ids_are_rejected(client, bad_id):
+    msg = signed("records", "search_policies", {"query": "refund rules"})
+    msg["id"] = bad_id
+    from app import bus
+    msg["meta"]["sig"] = bus.sign(msg)
+    r = client.post("/bus/deliver", json=msg).json()
+    assert r["ok"] is False
+    assert r["blocked"] == "bus_signature"
+    assert "invalid message id" in r["reason"]
 
 
 # ---------------------------------------------------------------------------

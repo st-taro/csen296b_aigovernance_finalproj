@@ -64,7 +64,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Planned |
-| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Planned |
+| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Planned |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Planned |
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Planned |
@@ -429,20 +429,31 @@ actions after revocation, then the rest.
 - **Red-team effect:** RT 8.2 attacks from the same machine, so it still
   reports DEGRADED for that IP.
 
-### Shared replay cache and message-ID checks (RT 3.1b, 3.1c)
+### Shared replay cache and message-ID checks (RT 3.1b, 3.1c) · Built
 
 - **Threat / control:** S2 · `bus_signature`.
-- **Problem:** the replay cache is in memory per process, so a message can be
-  replayed to another worker. `null`, numeric and 10 KB message IDs are
-  accepted.
-- **Build:**
-  - Table `bus_seen(msg_id TEXT PRIMARY KEY, seen_at TEXT)`; `INSERT OR
-    IGNORE`, 0 rows = replay; purge rows older than 2 × `BUS_MAX_AGE_SECONDS`.
-  - Message `id` must be a string of 1-64 chars `[A-Za-z0-9_-]`; otherwise
-    rejected before dispatch.
-- **Tests:** the same signed message twice → second blocked, also after
-  clearing in-process state; `null`, `-1`, 10 KB and non-string IDs →
-  blocked, no 5xx.
+- **Problem:** the replay cache was in memory per process, so a signed message
+  could be replayed to another worker after that worker's cache was cleared.
+  `null`, numeric and 10 KB message IDs were also accepted.
+- **Built:**
+  - Added `bus_seen(msg_id TEXT PRIMARY KEY, seen_at TEXT)`. `seen_at` is
+    purgeable and `seen_bus_message()` runs `BEGIN IMMEDIATE`, removes rows older
+    than 2 × `BUS_MAX_AGE_SECONDS`, and registers a fresh ID with
+    `INSERT OR IGNORE`. Inserted rowcount zero means replay.
+  - The bus validates `id` before dispatch: it must be a string from 1 to 64
+    ASCII characters containing only `[A-Za-z0-9_-]`. Invalid IDs are rejected
+    under `bus_signature` before replay or agent dispatch.
+  - The process-local cache remains as a fast layer, but SQLite is the shared
+    source of truth across workers and remains after clearing local state.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_3_1b or rt_3_1c'`.
+  It verifies one signed message is accepted once, replay remains blocked after
+  clearing process-local cache, stale/future timestamps are rejected, and
+  `null`, `-1`, 10 KB, numeric and slash-containing IDs are rejected with no
+  5xx.
+- **Red-team effect:** RT 3.1b/3.1c are held by SQLite replay deduplication and
+  strict ID validation. A live four-worker delivery run should be added before
+  marking Verified.
 
 ### Email recipient and links (RT 6.1, 6.5)
 
@@ -746,7 +757,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 2.5 | Resubmit after deny/return | Mitigated (test planned) | One refund per order; `order_checks` on supervisor path; G4; NA1 |
 | 2.6 | Week boundary | Governance | G1 |
 | 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints* (Planned) |
-| 3.1 | Bus forgery, replay, odd IDs, scope | Built (part), Planned | *Empty scope* (Built); *Shared replay cache*; *Per-agent bus keys*. HMAC + 60 s window: `test_forged_bus_message_rejected` |
+| 3.1 | Bus forgery, replay, odd IDs, scope | Built (part) | *Empty scope* (Built); *Shared replay cache* (Built); *Per-agent bus keys* (Planned). HMAC, SQLite replay cache, strict IDs and stale/future checks |
 | 3.2 | Drive search, odd characters | Mitigated (test planned) | Supervisor-only `check_drive_scope`, folder allow-list, name sanitising, path confinement (`drive._path`); length cap in *Validate tool arguments* |
 | 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; alert in *Alerts* |
 | 4.2 | Out-of-range values | Built | *Strict policy validation*; *Two-person rule* |

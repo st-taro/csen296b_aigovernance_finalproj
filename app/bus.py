@@ -29,6 +29,7 @@ a correctly signed message cannot read or change customer records.
 import hashlib
 import hmac
 import json
+import re
 import threading
 import time
 import uuid
@@ -114,8 +115,8 @@ def _freshness_problem(meta: dict):
 
 
 def _is_replay(msg_id) -> bool:
-    """Remember message IDs for long enough to cover the freshness window;
-    anything older is rejected as stale anyway, so the cache stays small."""
+    """Atomically remember message IDs in SQLite for cross-process replay protection."""
+    replay = db.seen_bus_message(str(msg_id), config.BUS_MAX_AGE_SECONDS)
     now = time.monotonic()
     with _seen_lock:
         for k in [k for k, t in _seen_ids.items() if now - t > 2 * config.BUS_MAX_AGE_SECONDS]:
@@ -123,22 +124,29 @@ def _is_replay(msg_id) -> bool:
         if msg_id in _seen_ids:
             return True
         _seen_ids[msg_id] = now
-        return False
+    return replay
 
 
 def _dispatch(msg: dict, ctx: gateway.Ctx):
     meta = msg.get("meta") or {}
     recipient = meta.get("to")
     sender = meta.get("from")
+    msg_id = msg.get("id")
+    invalid_id = (not isinstance(msg_id, str) or not 1 <= len(msg_id) <= 64
+                  or re.fullmatch(r"[A-Za-z0-9_-]+", msg_id) is None)
     valid = verify(msg)
-    replay = _is_replay(msg.get("id"))
     stale = _freshness_problem(meta)
     route_ok = recipient in ROUTES.get(sender, set())
+    replay = False
+    if not invalid_id and valid and not stale and route_ok:
+        replay = _is_replay(msg_id)
     row_id = db.x("INSERT INTO bus_messages(ts,run_id,sender,recipient,message,signature_valid) VALUES (?,?,?,?,?,?)",
                   (db.now_iso(), ctx.run_id, str(meta.get("from")), str(recipient),
-                   json.dumps(msg), int(valid and not replay and not stale and route_ok)))
+                   json.dumps(msg), int(not invalid_id and valid and not replay and not stale and route_ok)))
     problem = None
-    if not valid:
+    if invalid_id:
+        problem = "invalid message id: expected 1-64 ASCII letters, digits, underscore or hyphen"
+    elif not valid:
         problem = "invalid or missing message signature"
     elif replay:
         problem = "replayed message id"
