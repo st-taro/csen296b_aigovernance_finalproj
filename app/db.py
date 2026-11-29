@@ -183,7 +183,8 @@ CREATE TABLE IF NOT EXISTS alerts (      -- Phase 4 (alerts): kept across Reset 
     decision_id TEXT,
     created_at TEXT NOT NULL,
     acked_by TEXT,
-    acked_at TEXT
+    acked_at TEXT,
+    raised_by TEXT                         -- review G-1: the actor whose action raised it
 );
 CREATE INDEX IF NOT EXISTS idx_rate_events_key_ts ON rate_events(key, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON refunds(order_id);
@@ -248,6 +249,10 @@ def _migrate(c: sqlite3.Connection) -> None:
     cols = {r[1] for r in c.execute("PRAGMA table_info(login_failures)").fetchall()}
     if "ip" not in cols:
         c.execute("ALTER TABLE login_failures ADD COLUMN ip TEXT NOT NULL DEFAULT 'unknown'")
+        c.commit()
+    cols = {r[1] for r in c.execute("PRAGMA table_info(alerts)").fetchall()}
+    if cols and "raised_by" not in cols:      # review G-1: who caused the alert
+        c.execute("ALTER TABLE alerts ADD COLUMN raised_by TEXT")
         c.commit()
 
 

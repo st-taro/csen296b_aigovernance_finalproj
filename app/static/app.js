@@ -503,6 +503,7 @@ async function viewAlerts() {
     h("p", { class: "muted" }, "Raised for clamped or rejected policy uploads, repeated staff lockouts, kill-switch changes, a full review queue, a failed audit-chain check and supervisor overrides of an engine deny. Each links to the audit row (decision ID) of the event. Acknowledging is audited."),
     out,
     table([["#", a => a.id], ["Time", a => short(a.created_at)], ["Kind", a => a.kind], ["Detail", a => a.detail],
+           ["Raised by", a => a.raised_by || ""],
            ["Decision ID", a => h("code", {}, a.decision_id || "")],
            ["Status", a => a.acked_at ? `acknowledged by ${a.acked_by} at ${short(a.acked_at)}` : statusPill("open")],
            ["", a => a.acked_at ? "" : h("button", { class: "btn secondary", onclick: () => ack(a) }, "Acknowledge")]], r.alerts)));

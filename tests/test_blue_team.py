@@ -3630,3 +3630,32 @@ def test_review_f10_auth_resilience_monitor_mode_restores_old_lockout(client, di
         assert row is not None and "198.51.100.70" in row["reason"]
     finally:
         db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
+
+
+# ---------------------------------------------------------------------------
+# G-1: an alert about a supervisor's own action is acknowledged by another one
+# ---------------------------------------------------------------------------
+def test_review_g1_alert_about_own_action_needs_another_supervisor(client):
+    s, s2 = login(client, "supervisor"), login(client, "supervisor2", "super2123")
+    start = _last_alert_id()
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "G-1 drill"})
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "G-1 drill over"})
+    mine = _alerts_since(start, "kill_switch")
+    assert len(mine) == 2 and all(a["raised_by"] == "supervisor:supervisor" for a in mine)
+    r = client.post(f"/api/alerts/{mine[0]['id']}/ack", headers=s, json={"note": "it was me"})
+    assert r.status_code == 409 and "different supervisor" in r.json()["detail"], r.text
+    assert db.q1("SELECT acked_at FROM alerts WHERE id=?", (mine[0]["id"],))["acked_at"] is None
+    r = client.post(f"/api/alerts/{mine[0]['id']}/ack", headers=s2, json={"note": "checked with the team"})
+    assert r.status_code == 200 and r.json()["acked_by"] == "supervisor:supervisor2", r.text
+
+
+def test_review_g1_alerts_table_gets_raised_by_on_an_old_database(tmp_path):
+    import sqlite3 as _sq
+    c = _sq.connect(tmp_path / "old.db")
+    c.row_factory = _sq.Row
+    c.execute("CREATE TABLE login_failures (id INTEGER PRIMARY KEY, username TEXT, ts TEXT, ip TEXT)")
+    c.execute("CREATE TABLE alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, detail TEXT NOT NULL, "
+              "decision_id TEXT, created_at TEXT NOT NULL, acked_by TEXT, acked_at TEXT)")
+    db._migrate(c)
+    assert "raised_by" in {r[1] for r in c.execute("PRAGMA table_info(alerts)")}
+    c.close()
