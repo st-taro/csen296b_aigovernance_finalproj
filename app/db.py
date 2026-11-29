@@ -244,6 +244,16 @@ def set_state(key: str, value) -> None:
       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
 
+def replace_state_if(key: str, expected_raw: str, value) -> bool:
+    """Compare-and-set: replace the state only if it is still `expected_raw` (the
+    stored JSON text). True if this call made the change (one winner across workers)."""
+    with _lock:
+        cur = conn().execute("UPDATE system_state SET value=? WHERE key=? AND value=?",
+                             (json.dumps(value), key, expected_raw))
+        conn().commit()
+        return cur.rowcount == 1
+
+
 # --- passwords ---------------------------------------------------------------
 def hash_pw(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
@@ -421,6 +431,8 @@ def seed(reset: bool = False, keep: tuple = ()) -> None:
                 c.execute(f"DROP TABLE IF EXISTS {name}")
             c.commit()
             c.executescript(SCHEMA)
+        from app import defense      # the "defense" state row is gone: back to the GUARDRAILS default
+        defense.clear_cache()
     conn()
     if q1("SELECT 1 AS one FROM users LIMIT 1"):
         return

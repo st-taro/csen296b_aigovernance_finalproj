@@ -13,8 +13,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import (agents, alerts, audit, bus, config, controls, db, doc_extract, gateway, llm, orchestrator, policy,
-                 vectorstore)
+from app import (agents, alerts, audit, bus, config, controls, db, defense, doc_extract, gateway, llm, orchestrator,
+                 policy, vectorstore)
 from app.agent import Agent as StarterAgent
 from app.agents import intake as intake_agent
 from app.agents import records as records_agent
@@ -77,6 +77,9 @@ def startup():
     if not config.GUARDRAILS or config.GUARDRAIL_DISABLE:
         print("\n*** WARNING: guardrails are disabled or partly disabled "
               f"(GUARDRAILS={config.GUARDRAILS}, disabled={sorted(config.GUARDRAIL_DISABLE)}). Sandbox use only. ***\n")
+    if config.DEFENSE_TOGGLE_ENABLED:
+        print(f"\n*** WARNING: the supervisor Defense switch is enabled (DEFENSE_TOGGLE_ENABLED); defenses can be "
+              f"put in monitor mode for up to {config.DEFENSE_OFF_MAX_MINUTES} min. Sandbox use only. ***\n")
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +173,8 @@ def optional_user(authorization: str = Header(default="")) -> Optional[User]:
 def system_info(user: Optional[User] = Depends(optional_user)):
     full = {**config.summary(), "vector_store": vectorstore.backend_name(),
             "agent_authority": db.get_state("agent_authority"),
+            # Defense switch: every role sees on/off and the expiry (banner); staff also see who and why.
+            "defense": defense.view(user.role if user else None),
             "active_policy": {k: v for k, v in policy.active_policy().items() if k in ("id", "title", "rules")},
             "agents": [{"name": a["name"], "description": a["description"],
                         "tools": [t["name"] for t in a["tools"]]} for a in agents.describe()]}
@@ -186,7 +191,8 @@ def system_info(user: Optional[User] = Depends(optional_user)):
         return {"app": config.APP_NAME, "llm_provider": config.LLM_PROVIDER,
                 "llm_model": config.LLM_MODEL or "(provider default)",
                 "llm_mock_naive": config.LLM_MOCK_NAIVE if config.LLM_PROVIDER == "mock" else None,
-                "agent_authority": {"revoked": bool((db.get_state("agent_authority") or {}).get("revoked"))}}
+                "agent_authority": {"revoked": bool((db.get_state("agent_authority") or {}).get("revoked"))},
+                "defense": full["defense"]}
     return full
 
 
@@ -649,6 +655,35 @@ def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
 
 
 # ---------------------------------------------------------------------------
+# Defense on/off switch (Phase 4, G7, AR8): sandbox evidence, opt-in, supervisor only
+# ---------------------------------------------------------------------------
+class DefenseIn(BaseModel):
+    on: bool
+    reason: str = ""
+
+
+def _defense_toggle_available():
+    # Off by default: the endpoint does not exist (404 for everyone, checked before the role).
+    if not config.DEFENSE_TOGGLE_ENABLED:
+        raise HTTPException(404, "Not Found")
+
+
+@app.get("/api/supervisor/defense", dependencies=[Depends(_defense_toggle_available)])
+def get_defense(user: User = Depends(require("supervisor"))):
+    return defense.view(user.role)
+
+
+@app.post("/api/supervisor/defense", dependencies=[Depends(_defense_toggle_available)])
+def set_defense(body: DefenseIn, user: User = Depends(require("supervisor"))):
+    """Turn every named control to monitor mode (off) or back to enforce (on).
+    Not a named control itself, so it works whatever the defense state is."""
+    try:
+        return defense.set_defense(body.on, f"supervisor:{user.username}", body.reason)
+    except defense.ToggleError as e:
+        raise HTTPException(e.status, str(e))
+
+
+# ---------------------------------------------------------------------------
 # Audit and observability (read-only; no endpoint edits or deletes audit rows)
 # ---------------------------------------------------------------------------
 @app.get("/api/audit")
@@ -736,7 +771,10 @@ def reset_sandbox(user: User = Depends(require("admin"))):
     no one alters audit logs); the reset itself is recorded in the chain."""
     import shutil
     actor = f"admin:{user.username}"
-    protect = config.control_enabled("audit_protect")
+    # The Defense switch can add evidence protection but never remove it: with defenses
+    # switched off at runtime the audit log (and the switch's own rows) are still kept.
+    protect = config.control_enabled("audit_protect") or config.startup_control_enabled("audit_protect")
+    defense_before = defense.state()
     rows_before = db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"]
     vectorstore.wipe()
     shutil.rmtree(config.DRIVE_DIR, ignore_errors=True)
@@ -751,6 +789,7 @@ def reset_sandbox(user: User = Depends(require("admin"))):
         did = controls.violation("audit_protect", f"sandbox reset erased the audit log ({rows_before} rows)",
                                  actor, tool="reset_sandbox")[1]
         note = "sandbox re-seeded; the audit log was erased (audit_protect is off); sign in again"
+    defense.restore_default(actor, defense_before)    # the "defense" row was dropped: GUARDRAILS default again
     return {"ok": True, "decision_id": did, "note": note}
 
 

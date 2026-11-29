@@ -18,6 +18,11 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, 
 .sysbar { display: flex; gap: 6px; flex-wrap: wrap; }
 .userbar { display: flex; gap: 8px; align-items: center; }
 .sandbox-note { font-size: 12px; color: var(--muted); padding: 4px 16px; }
+/* Defense switch (Phase 4): shown to every role while defenses are off */
+.defense-banner { background: var(--bad); color: var(--bad-bg); font-weight: 700; padding: 8px 16px; text-align: center; }
+.defense-banner[hidden] { display: none; }
+button.pill { border: none; cursor: pointer; font-family: inherit; }
+button.pill:hover { outline: 1px solid currentColor; }
 .tabs { display: flex; gap: 4px; padding: 0 16px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
 .tabs button { background: none; border: none; border-bottom: 2px solid transparent; padding: 10px 12px; color: var(--muted); cursor: pointer; font: inherit; }
 .tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
