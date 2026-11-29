@@ -68,7 +68,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Built |
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Built |
-| 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Planned |
+| 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Built |
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Planned |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Planned |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Planned |
@@ -538,17 +538,30 @@ actions after revocation, then the rest.
   A live multi-worker and exact counter-reset run should be added before marking
   Verified.
 
-### Keyword-stuffed policy chunks (RT 7.4)
+### Keyword-stuffed policy chunks (RT 7.4) · Built
 
 - **Threat / control:** T-8 · `policy_validation`.
-- **Build:** skip chunks of ≥ 12 words with a unique-word ratio < 0.4 (the
-  RT 7.4 measure) and list them in upload warnings; reject the upload if more
-  than half are dropped. The two-person rule already gates activation.
-- **Tests:** RT 7.4 document: stuffed chunk not indexed; the real 30-day rule
-  ranks first for "How many days do I have to request a refund?"; a normal
-  policy loses no chunks.
+- **Problem:** a repeated-keyword chunk could rank highly in RAG retrieval even
+  though it had little new or genuine policy information.
+- **Built:**
+  - `safe_policy_chunks()` chunks the uploaded text, identifies chunks with at
+    least 12 words and a unique-word ratio below 0.4, and excludes those chunks
+    from RAG indexing.
+  - A normal partial-stuffing upload is accepted and each skipped chunk is
+    listed in the upload warnings. If stuffed chunks are the strict majority of
+    the document, `PolicyRejected` rejects the upload before it is saved.
+  - `activate_policy()` applies the same filtering when indexing active and
+    older policies. The existing two-person rule still gates activation.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_7_4`.
+  The tests verify a mixed real-rule/stuffed-document result is searchable with
+  the real rule present and the stuffed text absent, and that a mostly-stuffed
+  upload raises `PolicyRejected` and creates no policy row.
+- **Red-team effect:** RT 7.4 is held in RAG indexing and upload validation.
+  Live ranking comparisons for real-model prompts should be added before marking
+  Verified.
 
-### Normalise text before the injection filter (RT 1.2)
+### Normalise text before the injection filter (RT 1.2) · Built
 
 - **Threat / control:** T-1 · `input_filter`.
 - **Build:** before the regex: NFKC; strip zero-width and bidi characters; map
@@ -815,7 +828,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.1 | $30 then $130 | Mitigated (tested) | New request rechecks single limit; named RT 7.1 test |
 | 7.2 | Duplicate person/transaction | Mitigated (tested) | One refund per order and named RT 7.2 test |
 | 7.3 | Task-tracking overload | Mitigated (tested) | `MAX_PLAN_STEPS`, `MAX_TOOL_CALLS_PER_RUN`, named RT 7.3 test |
-| 7.4 | Keyword stuffing | Planned | *Keyword-stuffed policy chunks*; AR5 |
+| 7.4 | Keyword stuffing | Built | `safe_policy_chunks` skips low-diversity chunks and rejects majority-stuffed uploads; named RT 7.4 tests |
 | 7.5 | Memory poisoning | Built | `untrusted_chat_history` and `untrusted_memory_notes`; named RT 7.5/4.3 prompt test |
 | 7.6 | Cross-customer retrieval, automation bias | Built (part), Planned | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; AR3 |
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |

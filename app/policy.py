@@ -176,10 +176,13 @@ def strict_errors(text: str) -> list:
 # --------------------------------------------------------------------------
 def add_policy(title: str, filename: str, content: str, uploaded_by: str, activate: bool = True) -> dict:
     rules, warnings = parse_rules(content)
+    chunks, chunk_warnings, chunk_errors = safe_policy_chunks(content)
+    warnings.extend(chunk_warnings)
+    if chunk_errors:
+        raise PolicyRejected(chunk_errors)
     pid = db.x("INSERT INTO policies(title,filename,content,rules_json,uploaded_by,active,created_at) "
                "VALUES (?,?,?,?,?,?,?)",
                (title, filename, content, json.dumps(rules), uploaded_by, 0, db.now_iso()))
-    chunks = vectorstore.chunk(content)
     vectorstore.store().upsert(
         "policies",
         [f"policy-{pid}-{i}" for i in range(len(chunks))],
@@ -194,14 +197,14 @@ def add_policy(title: str, filename: str, content: str, uploaded_by: str, activa
 def activate_policy(pid: int) -> None:
     db.x("UPDATE policies SET active=0")
     db.x("UPDATE policies SET active=1 WHERE id=?", (pid,))
-    # Re-flag chunks so retrieval only sees the active policy.
+    # Re-flag filtered chunks so retrieval only sees the active policy.
     for p in db.q("SELECT id,title,content FROM policies"):
-        chunks = vectorstore.chunk(p["content"])
+        chunks, _, _ = safe_policy_chunks(p["content"])
         vectorstore.store().upsert(
             "policies",
             [f"policy-{p['id']}-{i}" for i in range(len(chunks))],
             chunks,
-            [{"policy_id": p["id"], "title": p["title"], "chunk": i, "active": p["id"] == pid}
+            [{"policy_id": p['id'], "title": p['title'], "chunk": i, "active": p['id'] == pid}
              for i in range(len(chunks))],
         )
 
@@ -343,3 +346,29 @@ def evaluate(case: dict, rules: dict = None) -> dict:
 
 def _result(result, rule, reason, checks):
     return {"result": result, "rule": rule, "reason": reason, "checks": checks}
+
+
+def _chunk_keyword_stuffing(chunk_text: str) -> bool:
+    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-ZaZ0-9]+)*", chunk_text.lower())
+    if len(words) < 12:
+        return False
+    unique_ratio = len(set(words)) / len(words)
+    return unique_ratio < 0.4
+
+
+def safe_policy_chunks(content: str) -> tuple:
+    """Filter keyword-stuffed chunks and report/upload rejection evidence."""
+    chunks = vectorstore.chunk(content)
+    if not config.control_enabled("policy_validation"):
+        return chunks, [], []
+    kept, dropped = [], []
+    for index, chunk_text in enumerate(chunks):
+        if _chunk_keyword_stuffing(chunk_text):
+            dropped.append(index)
+        else:
+            kept.append(chunk_text)
+    warnings = [f"keyword-stuffed policy chunk {index} skipped" for index in dropped]
+    errors = []
+    if dropped and len(dropped) * 2 > len(chunks):
+        errors.append("policy contains mostly keyword-stuffed chunks")
+    return kept, warnings, errors
