@@ -82,7 +82,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
-| 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
+| 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Built |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
 
 ## Rules every defence follows
@@ -904,14 +904,32 @@ actions after revocation, then the rest.
   the response or a tool call; an alert is raised.
 - **Limit:** detection only; paraphrased leaks are missed (AR2).
 
-### Dependency audit (BT 9, layer 3)
+### Dependency audit (BT 9, layer 3) · Built
 
-- **Threat / control:** supply chain (LLM04 / ASI04 review in the progress
-  report) · process only.
-- **Build:** run `pip-audit -r requirements.txt` before each evidence run;
-  save output under `blueteam/evidence/`; record each finding and whether it
-  is reachable from the app.
+- **Threat / control:** T-11 supply chain (LLM04 / ASI04) · process only.
+- **Built:** first audit on 2026-11-29 with `pip-audit` 2.10.1, run from its
+  own virtualenv against every package installed in the project `.venv`
+  (98 packages). The installed set is audited rather than
+  `-r requirements.txt` because `requirements.txt` has minimum versions only,
+  so `-r` would resolve a different set than the one tested. Evidence:
+  [evidence/dependency-audit/](evidence/dependency-audit/README.md)
+  (`pip-audit.json`, `pip-freeze.txt`, findings and reachability).
+- **Findings:** 12 distinct advisories in 2 packages (pip-audit counts 19,
+  some twice under different IDs).
+  - `chromadb` 1.5.9: 4 advisories (CVE-2026-45829, -45833, -45831,
+    -45830), all in the Chroma **server** API and its RBAC provider, with no
+    fixed release yet. **Not reachable:** the app uses
+    `chromadb.PersistentClient` in-process and never starts the Chroma HTTP
+    server. Accepted as AR9.
+  - `pip` 23.2.1: 8 advisories, fixed in pip 26.2. Not imported by the app;
+    they matter only while installing packages. Fix: upgrade pip in every
+    project virtualenv (`python -m pip install --upgrade "pip>=26.2"`).
+  - No other package has a known vulnerability.
+- **Process:** re-run before each evidence run (config A / B) and save the
+  output next to the first one.
 - **Tests:** none; the saved report is the evidence.
+- **Open:** exact version pins or a lock file (T-11 gap) are a team decision
+  and are not changed here.
 
 ### Defense on/off switch in the UI (sandbox evidence)
 
@@ -1011,7 +1029,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
 | 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests; *Alerts*: review-queue high-water raises `review_queue` (`test_p4_alert_when_review_queue_crosses_threshold`) |
-| 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3) |
+| 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3, Built): `evidence/dependency-audit/`, 0 reachable findings, AR9 |
 
 ## Governance decisions
 
@@ -1050,6 +1068,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
 | AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Planned); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
 | AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7); supervisor only; reason required; auto-revert; `would_block` rows still written | Audit row + alert on every change; red banner for all roles | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
+| AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears |
 
 ## Success metrics
 
