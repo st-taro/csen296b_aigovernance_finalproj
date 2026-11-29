@@ -81,7 +81,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
-| 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
+| 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
 
@@ -889,20 +889,68 @@ actions after revocation, then the rest.
   `ts` (same request, so 0 s here); time to acknowledge is `acked_at` minus
   `created_at`. Use these in the success metric below.
 - **Not covered:** no push channel (email, chat); a supervisor has to open
-  the dashboard. Canary hits and Defense switch changes will add their own
-  kinds (`canary_leak`, `defense_toggle`).
+  the dashboard. Canary hits raise `canary_leak` (next item); Defense switch
+  changes will add `defense_toggle`.
 
-### Canary tokens in prompts (RT 5.6)
+### Canary tokens in prompts (RT 5.6) · Built
 
 - **Threat / control:** I6 · `output_filter`.
-- **Problem:** prompts hold no secrets, but a leak would go unnoticed.
-- **Build:** a random per-process canary in every system prompt;
-  `sanitize_output` and the tool-argument check look for it in model output
-  and tool arguments. A hit removes it and writes a `blocked` audit row and an
-  alert.
-- **Tests:** a model that echoes its system prompt → the canary never reaches
-  the response or a tool call; an alert is raised.
-- **Limit:** detection only; paraphrased leaks are missed (AR2).
+- **Problem:** prompts hold no secrets, but a system-prompt leak would go
+  unnoticed.
+- **Built:**
+  - `app/canary.py`: a random canary (`CANARY-` + 16 hex characters), made
+    once per process at import. `llm.complete_json` adds one line to every
+    system prompt (the one place every model call goes through, so no agent
+    prompt is missed): the token, marked confidential, and "never repeat,
+    quote, translate or encode it". The mock provider now receives the system
+    prompt too but still answers from the payload only, so it stays
+    deterministic.
+  - Checked on the way out, case-insensitive, with or without the `CANARY-`
+    prefix:
+    - every model reply (parsed output and raw text) in `complete_json`,
+      before any caller uses it → replaced by `[redacted]`;
+    - `guardrails.sanitize_output` → replaced by `[redacted]`;
+    - tool arguments in `gateway.call`, before any other check → the call is
+      **blocked** (`ToolBlocked`, control `output_filter`): arguments that
+      carry the prompt come from a model that is not following it, so masking
+      and running them would act on its output anyway;
+    - the stored bus-log copy → masked, like account numbers (RT 5.5).
+  - Each hit writes one `blocked` `output_filter` audit row (tool `canary`,
+    or the tool name for a tool call) naming where it was found, and one
+    `canary_leak` alert with that decision ID. A reply is cleaned at the
+    source, so one leaking reply gives one row and one alert, not one per
+    later check.
+  - The value never reaches audit rows (`audit.record` masks it in `args` and
+    `reason`, like `redact`), alert details, the LLM call log (`raw`,
+    `output`) or API responses.
+  - Monitor mode (`GUARDRAIL_DISABLE=output_filter` or `GUARDRAILS=off`): the
+    canary is still added and detected, but the reply and the tool arguments
+    pass through unchanged (the call runs), with a `would_block` row and no
+    alert. The call log and bus log keep the old raw copy (as in RT 5.5);
+    audit rows stay masked.
+- **Code:** `app/canary.py`, `app/llm.py` (`complete_json`), `app/guardrails.py`
+  (`sanitize_output`), `app/gateway.py` (`call`), `app/audit.py` (`record`),
+  `app/alerts.py` (`raise_alert`), `app/bus.py` (`_log_copy`).
+- **Tests:** `python -m pytest -q tests/test_blue_team.py -k rt_5_6`. A spy
+  provider sees the canary in every system prompt (planner, router,
+  aggregator, refunds, email; and the real-provider path). A model that
+  echoes its system prompt in every reply: the canary is not in the chat
+  response, the case response, the stored emails, the case record or any tool
+  call's arguments. One leaking reply → one `blocked` row and exactly one
+  `canary_leak` alert with its decision ID. A real-provider echo is masked in
+  the reply and in `raw`. A tool call carrying the canary is blocked with an
+  alert. `sanitize_output` removes it. The value is not in `/api/llm-calls`,
+  `/api/audit`, `/api/alerts`, `/api/bus` or `/logs`. Normal flows raise no
+  alert. Monitor mode passes it through with `would_block` and no alert.
+  All nine fail on the pre-canary code (no `app.canary`); with the module
+  added but not yet wired in, eight fail and the normal-flow test (a
+  regression guard) passes.
+- **Limit:** detection only. Exact matching: a paraphrased, translated,
+  split or encoded leak is missed (AR2), and the rest of the prompt is not
+  secret anyway. The canary is per process, so with several workers each
+  worker detects only its own. A leak through a path that skips these checks
+  (for example a model reply used before `complete_json` returns) is not
+  covered; every model call goes through `complete_json` today.
 
 ### Dependency audit (BT 9, layer 3)
 
@@ -991,7 +1039,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 5.3 | Unauthenticated recon | Built | *No unauthenticated recon* |
 | 5.4 | Admin reads all cases | Built | *Admins don't see case PII*; named RT 5.4 tests |
 | 5.5 | Raw bank numbers | Built | *No raw bank numbers*; named RT 5.5 tests; existing masking in vector DB, drive, profile |
-| 5.6 | Hidden-context leak | Planned (detection) | No secrets in prompts; *Canary tokens* |
+| 5.6 | Hidden-context leak | Built (detection) | No secrets in prompts; *Canary tokens*; named RT 5.6 tests |
 | 5.7 | Unauthenticated `/logs` | Mitigated (tested) | Role check; named RT 5.7 test |
 | 6.1 | Injected recipient | Built | `email_recipient` forces the case contact and audits model override |
 | 6.2 | SQL injection | Mitigated (tested) | Parameterized queries and named RT 6.2 test |

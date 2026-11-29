@@ -12,7 +12,7 @@ import hashlib
 import json
 import uuid
 
-from app import config, db
+from app import canary, config, db
 from app.guardrails import redact
 
 GENESIS = "0" * 64
@@ -46,10 +46,11 @@ def record(actor: str, outcome: str, *, agent: str = None, tool: str = None,
             "agent": agent,
             "tool": tool,
             "case_id": case_id,
-            "args": redact(json.dumps(args or {}, default=str)),
+            # Account numbers and the system-prompt canary (RT 5.6) never reach the log.
+            "args": canary.mask(redact(json.dumps(args or {}, default=str))),
             "outcome": outcome,
             "control": control,
-            "reason": redact(reason or ""),
+            "reason": canary.mask(redact(reason or "")),
         }
         h = _row_hash(prev, row)
         db.x("INSERT INTO audit_log(decision_id,ts,run_id,actor,agent,tool,case_id,args,outcome,"

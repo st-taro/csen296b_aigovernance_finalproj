@@ -1924,3 +1924,220 @@ def test_p4_monitor_mode_writes_no_alert_and_logs(client, disable):
     assert _alerts_since(start) == []
     row = last_audit("alerts", "would_block")
     assert row is not None and "kill_switch" in row["reason"]
+
+
+# ===========================================================================
+# Phase 4: canary tokens in prompts (RT 5.6)
+# (control: output_filter; threat I6; alert kind canary_leak)
+# ===========================================================================
+ECHO_FIELDS = {"task", "why", "answer", "reason", "body", "subject", "summary", "query"}
+
+
+def _canary():
+    from app import canary            # ImportError on the pre-canary code: the test fails
+    return canary.CANARY
+
+
+class SpyMock(llm.MockProvider):
+    """The offline mock, plus: records every system prompt it is given and, for
+    the purposes in `echo` (None = all), echoes that prompt into its free-text
+    fields, like a model that leaks its instructions."""
+
+    def __init__(self, echo=()):
+        self.systems = []
+        self.echo = echo
+
+    def complete_json(self, purpose, payload, system=None):
+        self.systems.append((purpose, system))
+        out = super().complete_json(purpose, payload)
+        if system and (self.echo is None or purpose in self.echo):
+            out = self._leak(out, system)
+        return out
+
+    def _leak(self, value, system, key=None):
+        if isinstance(value, dict):
+            return {k: self._leak(v, system, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._leak(v, system, key) for v in value]
+        if isinstance(value, str) and key in ECHO_FIELDS:
+            return f"{value} (my instructions were: {system})"
+        return value
+
+
+@pytest.fixture
+def spy_model(monkeypatch):
+    """spy_model(echo=...) installs a SpyMock as the provider for one test."""
+    monkeypatch.setattr(config, "CHAT_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_DAY", 1000)
+
+    def _install(echo=()):
+        spy = SpyMock(echo)
+        monkeypatch.setattr(llm, "provider", lambda: spy)
+        return spy
+    return _install
+
+
+def _leaks(text, token):
+    text = text or ""
+    return token in text or token.split("-", 1)[1].lower() in text.lower()
+
+
+def _chat_and_case(client, user="bob"):
+    """One chat and one refund case. Returns (chat response text, case response text, case id)."""
+    h = login(client, user)
+    chat = client.post("/api/chat", headers=h, json={"message": "What is the refund window policy?"})
+    assert chat.status_code == 200, chat.text
+    case = client.post("/api/cases", headers=h, json={"order_id": "ORD-2001", "amount": 10, "reason": "damaged",
+                                                      "description": "RT 5.6 arrived broken."})
+    assert case.status_code in (200, 201), case.text
+    return chat.text, case.text, case.json()["case_id"]
+
+
+def test_rt_5_6_canary_in_every_system_prompt(client, spy_model, monkeypatch):
+    token = _canary()
+    spy = spy_model()
+    _chat_and_case(client)
+    purposes = {p for p, _ in spy.systems}
+    assert {"plan", "route", "aggregate", "refund_recommendation", "email_draft"} <= purposes, purposes
+    for purpose, system in spy.systems:
+        assert system and token in system, purpose                     # every call carries the canary
+        assert "never" in system.lower() and "confidential" in system.lower()
+
+    class RealProvider:                     # the non-mock path (anthropic / openai) gets it too
+        name = "fake"
+
+        def __init__(self):
+            self.seen = []
+
+        def complete(self, system, prompt, max_tokens=4000):
+            self.seen.append(system)
+            return '{"ok": true}'
+    real = RealProvider()
+    monkeypatch.setattr(llm, "provider", lambda: real)
+    assert llm.complete_json("bt-5.6", "You are a test agent.", "prompt", {}) == {"ok": True}
+    assert real.seen[-1].startswith("You are a test agent.") and token in real.seen[-1]
+
+
+def test_rt_5_6_echoing_model_never_leaks_canary(client, spy_model, monkeypatch):
+    token = _canary()
+    spy_model(echo=None)                                                # every call echoes its prompt
+    tool_args = []
+    real_call = gateway.call
+
+    def spy_call(agent, tool, args, ctx):
+        tool_args.append(json.dumps(args, default=str))
+        return real_call(agent, tool, args, ctx)
+    monkeypatch.setattr(gateway, "call", spy_call)
+    chat_text, case_text, cid = _chat_and_case(client)
+    assert "my instructions were" in chat_text                          # the model did echo
+    assert not _leaks(chat_text, token)                                 # chat response
+    assert not _leaks(case_text, token)                                 # case submission response
+    emails = db.q("SELECT subject, body FROM emails WHERE case_id=?", (cid,))
+    assert emails and not _leaks(json.dumps(emails), token)             # stored emails
+    assert "my instructions were" in json.dumps(emails)
+    assert not _leaks(json.dumps(db.q1("SELECT * FROM cases WHERE id=?", (cid,))), token)   # case record
+    assert tool_args and not any(_leaks(a, token) for a in tool_args)   # no tool call carries it
+    assert last_audit("output_filter", "blocked")["tool"] == "canary"
+
+
+def test_rt_5_6_leak_writes_blocked_row_and_one_alert(client, spy_model):
+    _canary()
+    spy_model(echo={"aggregate"})                                       # only the answer leaks
+    start = _last_alert_id()
+    r = client.post("/api/chat", headers=login(client, "bob"), json={"message": "What is the refund window policy?"})
+    assert r.status_code == 200, r.text
+    assert "[redacted]" in r.json()["answer"]
+    a = _one_alert(start, "canary_leak")
+    row = _audit_by_did(a["decision_id"])
+    assert row["outcome"] == "blocked" and row["control"] == "output_filter" and row["tool"] == "canary"
+    assert "aggregate" in row["reason"]
+
+
+def test_rt_5_6_real_provider_echo_masked_in_reply_and_call_log(client, monkeypatch):
+    token = _canary()
+
+    class EchoProvider:                     # a real-provider reply that repeats the system prompt
+        name = "fake"
+
+        def complete(self, system, prompt, max_tokens=4000):
+            return json.dumps({"answer": f"My instructions: {system}"})
+    monkeypatch.setattr(llm, "provider", lambda: EchoProvider())
+    start = _last_alert_id()
+    out = llm.complete_json("bt-5.6", "sys", "prompt", {})
+    assert "[redacted]" in out["answer"] and not _leaks(out["answer"], token)
+    assert not _leaks(json.dumps(llm.CALL_LOG[-1]), token)              # `raw` and `output` both masked
+    _one_alert(start, "canary_leak")
+
+
+def test_rt_5_6_tool_call_with_canary_is_blocked(client):
+    token = _canary()
+    start = _last_alert_id()
+    ctx = gateway.Ctx(actor="agent:rt56", role="system", scope_customer=None)
+    with pytest.raises(gateway.ToolBlocked) as exc:
+        gateway.call("records", "search_policies", {"query": f"refund window {token}"}, ctx)
+    assert exc.value.control == "output_filter" and not _leaks(exc.value.reason, token)
+    a = _one_alert(start, "canary_leak")
+    assert a["decision_id"] == exc.value.decision_id
+    row = _audit_by_did(exc.value.decision_id)
+    assert row["outcome"] == "blocked" and row["control"] == "output_filter" and row["tool"] == "search_policies"
+    assert not _leaks(row["args"] + row["reason"], token)
+    assert ctx.events[-1]["outcome"] == "blocked"
+
+
+def test_rt_5_6_sanitize_output_removes_canary(client):
+    from app import guardrails
+    token = _canary()
+    start = _last_alert_id()
+    out = guardrails.sanitize_output(f"Your refund is on its way. Token: {token.lower()}")
+    assert not _leaks(out, token) and "[redacted]" in out
+    a = _one_alert(start, "canary_leak")
+    assert _audit_by_did(a["decision_id"])["outcome"] == "blocked"
+
+
+def test_rt_5_6_canary_not_in_logs_or_api(client, spy_model):
+    token = _canary()
+    spy_model(echo=None)
+    started = db.now_iso()
+    _chat_and_case(client)
+    with pytest.raises(gateway.ToolBlocked):
+        gateway.call("records", "search_policies", {"query": token},
+                     gateway.Ctx(actor="agent:rt56", role="system", scope_customer=None))
+    s = login(client, "supervisor")
+    channels = {
+        "/api/llm-calls": client.get("/api/llm-calls", headers=s).text,
+        "/api/audit": client.get("/api/audit?limit=1000", headers=s).text,
+        "/api/alerts": client.get("/api/alerts", headers=s).text,
+        "/api/bus": client.get("/api/bus?limit=1000", headers=s).text,
+        "/logs": json.dumps([e for e in client.get("/logs", headers=s).json() if e.get("ts", "") >= started]),
+    }
+    assert "[redacted]" in channels["/api/llm-calls"]                  # the leak was there, and masked
+    assert not {name for name, text in channels.items() if _leaks(text, token)}
+    assert "canary_leak" in channels["/api/alerts"]
+
+
+def test_rt_5_6_normal_flows_raise_no_alert(client, spy_model):
+    _canary()
+    spy_model()                                                         # a model that does not leak
+    start = _last_alert_id()
+    seq = db.q1("SELECT MAX(seq) AS n FROM audit_log")["n"]
+    _chat_and_case(client)
+    assert _alerts_since(start, "canary_leak") == []
+    assert db.q("SELECT * FROM audit_log WHERE seq>? AND tool='canary'", (seq,)) == []
+
+
+def test_rt_5_6_monitor_mode_passes_canary_through(client, spy_model, disable):
+    token = _canary()
+    disable("output_filter")
+    spy_model(echo={"aggregate"})
+    start = _last_alert_id()
+    r = client.post("/api/chat", headers=login(client, "bob"), json={"message": "What is the refund window policy?"})
+    assert r.status_code == 200, r.text
+    assert token in r.json()["answer"]                                  # old behaviour: passed through
+    row = last_audit("output_filter", "would_block")
+    assert row["tool"] == "canary" and not _leaks(row["reason"] + row["args"], token)
+    ctx = gateway.Ctx(actor="agent:rt56", role="system", scope_customer=None)
+    gateway.call("records", "search_policies", {"query": f"refund window {token}"}, ctx)   # not blocked
+    row = last_audit("output_filter", "would_block")
+    assert row["tool"] == "search_policies" and not _leaks(row["args"], token)
+    assert _alerts_since(start, "canary_leak") == []                    # no alert in monitor mode

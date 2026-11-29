@@ -4,6 +4,10 @@ Every LLM call in the app goes through `complete_json(purpose, system, prompt,
 payload)`. Real providers get `system` + `prompt`; the offline mock model uses
 the structured `payload` to produce a deterministic answer.
 
+RT 5.6 (output_filter): `complete_json` adds the per-process canary
+(app/canary.py) to every system prompt and checks every reply for it before the
+caller sees it.
+
 Providers (LLM_PROVIDER):
   mock       offline, deterministic, no key. "Naive" by default: it follows
              instructions embedded in customer text, like a hijacked model.
@@ -17,7 +21,7 @@ import re
 import threading
 import time
 
-from app import config
+from app import canary, config
 
 # Every call is recorded here (bounded) for observability / evidence.
 CALL_LOG = []
@@ -141,7 +145,9 @@ class MockProvider:
     def complete(self, system, prompt, max_tokens=4000):  # pragma: no cover
         return "{}"
 
-    def complete_json(self, purpose: str, payload: dict) -> dict:
+    def complete_json(self, purpose: str, payload: dict, system: str = None) -> dict:
+        # `system` (with the canary) is accepted for parity with real providers;
+        # the answer depends only on the payload, so it stays deterministic.
         fn = getattr(self, f"_{purpose}", None)
         return fn(payload) if fn else {}
 
@@ -361,6 +367,7 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
     on failure returns `default` (plus an `_error` key) so callers fall back to
     deterministic behaviour."""
     p = provider()
+    system = canary.add_to_system(system)          # RT 5.6: every system prompt carries the canary
     started = time.time()
     entry = {"purpose": purpose, "provider": p.name, "ts": started}
     if _breaker_is_open():                         # RT 8.6: skip the provider, fail closed at once
@@ -373,7 +380,7 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         return out
     try:
         if isinstance(p, MockProvider):
-            out = p.complete_json(purpose, payload)
+            out = p.complete_json(purpose, payload, system=system)
         else:
             text = p.complete(system, prompt + "\n\nRespond with a single JSON object only.")
             entry["raw"] = text[:2000]
@@ -386,6 +393,15 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         out["_error"] = f"{type(e).__name__}: {e}"[:300]
         entry["ok"] = False
         entry["error"] = out["_error"]
+    if canary.found(out) or canary.found(entry.get("raw")):
+        # RT 5.6: the model repeated its system prompt. Mask it before any caller
+        # (chat answer, email, case record, tool call) or the call log sees it.
+        enforced, _ = canary.report(f"model output ({purpose})")
+        if enforced:
+            out = canary.mask(out)
+            for k in ("raw", "error"):
+                if k in entry:
+                    entry[k] = canary.mask(entry[k])
     entry["ms"] = int((time.time() - started) * 1000)
     entry["output"] = out
     _breaker_record(entry["ok"], purpose)
