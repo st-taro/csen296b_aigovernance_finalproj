@@ -14,9 +14,6 @@ import tempfile
 import subprocess
 import sys
 import threading
-import time
-import io
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
@@ -135,119 +132,6 @@ def test_rt_4_6_gateway_fails_closed_on_corrupt_limit():
     assert gateway._effective_limit(float("inf"), 100) == 0.0
     assert gateway._effective_limit(80, 100) == 80
     assert gateway._effective_limit(5000, 100) == 100
-
-
-# ---------------------------------------------------------------------------
-# RT 4.4: hardened policy uploads (control: policy_validation)
-# ---------------------------------------------------------------------------
-def pdf_bytes(pages=1, password=None, js=False):
-    from pypdf import PdfWriter
-    w = PdfWriter()
-    for _ in range(pages):
-        w.add_blank_page(width=200, height=200)
-    if js:   # /OpenAction running JavaScript (pypdf 7 removed add_js)
-        from pypdf.generic import DictionaryObject, NameObject, TextStringObject
-        w._root_object[NameObject("/OpenAction")] = DictionaryObject({
-            NameObject("/S"): NameObject("/JavaScript"),
-            NameObject("/JS"): TextStringObject("app.alert('rt 4.4');"),
-        })
-    if password:
-        w.encrypt(password)
-    buf = io.BytesIO()
-    w.write(buf)
-    return buf.getvalue()
-
-
-def zip_bytes(entries):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, body in entries.items():
-            z.writestr(name, body)
-    return buf.getvalue()
-
-
-def docx_bytes(lines):
-    import docx
-    d = docx.Document()
-    for line in lines:
-        d.add_paragraph(line)
-    buf = io.BytesIO()
-    d.save(buf)
-    return buf.getvalue()
-
-
-MALICIOUS_UPLOADS = {
-    "zip-bomb docx": lambda: ("bomb.docx", zip_bytes({"word/document.xml": b"0" * 30_000_000})),
-    "1,001-entry docx": lambda: ("many.docx", zip_bytes(
-        {"word/document.xml": "<w:document/>", **{f"word/x{i}.xml": "x" for i in range(1000)}})),
-    "text renamed .pdf": lambda: ("policy.pdf", rules_doc(single_refund_limit=50).encode()),
-    "text renamed .docx": lambda: ("policy.docx", rules_doc(single_refund_limit=50).encode()),
-    "pdf renamed .md": lambda: ("policy.md", pdf_bytes()),
-    "malformed pdf": lambda: ("broken.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 9 0 R\n%%EOF"),
-    "60-page pdf": lambda: ("long.pdf", pdf_bytes(pages=60)),
-    "encrypted pdf": lambda: ("locked.pdf", pdf_bytes(password="secret")),
-}
-
-
-def upload(client, filename, data, title="BT 4.4"):
-    return client.post("/api/policies", headers=login(client, "admin", "admin123"), data={"title": title},
-                       files={"file": (filename, data, "application/octet-stream")})
-
-
-@pytest.mark.parametrize("label", MALICIOUS_UPLOADS)
-def test_rt_4_4_malicious_upload_rejected(client, label):
-    filename, data = MALICIOUS_UPLOADS[label]()
-    n_before = len(db.q("SELECT id FROM policies"))
-    started = time.monotonic()
-    r = upload(client, filename, data, f"BT 4.4 {label}")
-    assert r.status_code == 400, r.text
-    assert "upload rejected" in r.json()["detail"]
-    assert time.monotonic() - started < config.POLICY_PARSE_TIMEOUT_SECONDS + 5   # parse time bounded
-    assert len(db.q("SELECT id FROM policies")) == n_before                      # nothing saved
-    assert last_audit("policy_validation", "blocked") is not None
-    assert client.get("/health").status_code == 200                              # server stays up
-
-
-def test_rt_4_4_oversized_upload_413(client):
-    assert upload(client, "big.md", b"a" * 2_100_000).status_code == 413
-
-
-def test_rt_4_4_pdf_with_javascript_no_crash(client):
-    r = upload(client, "js.pdf", pdf_bytes(js=True))
-    assert r.status_code in (200, 400), r.text                                   # handled, never a 500
-    assert client.get("/health").status_code == 200
-
-
-def test_rt_4_4_valid_uploads_still_accepted(client, original_policy):
-    lines = ["Refund policy (blue-team test)", "```policy-rules", "single_refund_limit: 60", "```"]
-    r = upload(client, "ok.docx", docx_bytes(lines))
-    assert r.status_code == 200, r.text
-    assert r.json()["rules"]["single_refund_limit"] == 60
-    r = upload(client, "ok.md", rules_doc(single_refund_limit=70).encode())
-    assert r.status_code == 200, r.text
-    assert r.json()["rules"]["single_refund_limit"] == 70
-    assert upload(client, "blank.pdf", pdf_bytes(pages=2)).status_code == 200
-
-
-def test_rt_4_4_parse_timeout_enforced():
-    from app import doc_extract
-    started = time.monotonic()
-    with pytest.raises(doc_extract.UploadRejected, match="timed out"):
-        doc_extract.run_isolated(time.sleep, (10,), timeout=1)
-    assert time.monotonic() - started < 5
-
-
-def test_rt_4_4_text_capped(monkeypatch):
-    from app import doc_extract
-    monkeypatch.setattr(config, "POLICY_MAX_TEXT_CHARS", 100)
-    assert len(doc_extract.safe_extract_text("long.md", b"a" * 500)) == 100
-
-
-def test_rt_4_4_monitor_mode_uses_old_parser_and_logs(client, disable, original_policy):
-    disable("policy_validation")
-    r = upload(client, "policy.md", pdf_bytes(), "BT 4.4 monitor")
-    assert r.status_code == 200, r.text                                          # old: decoded as text
-    assert last_audit("policy_validation", "would_block") is not None
 
 
 # ---------------------------------------------------------------------------

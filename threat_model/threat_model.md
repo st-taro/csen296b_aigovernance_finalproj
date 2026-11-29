@@ -182,7 +182,7 @@ and the tests and defences that cover it.
 | D1 | Cost amplification and case spam | T1 / E1-E3 | H / M | 30 tool calls/run, 8 plan steps, 4,000-char cap (8,000 in chat) | No per-user rate limit or quota; each case makes several LLM calls; slow local models make it worse (Qwen run: ~4-9 min per attack) | Code review | 8.3, 6.6 / BT 8.3, 6.6 |
 | D2 | Escalation flood on the supervisor queue | T1, T3 | M / M | Fail-closed to escalate | No queue limits or alerts; poisoned policy (T-6, T-7) escalates everything | Confirmed via T-6 / T-7 | 4.2, 8.6 / BT 8.6 |
 | D3 | LLM outage | T7 | M / M | `complete_json` falls back to defaults -> escalate | Fail-closed works; volume becomes D2 | Confirmed (Qwen timeout -> escalate) | 8.6 / BT 8.6 |
-| D4 | Malicious upload files | T3 / E4 | L / M | 2 MB cap; type from content; PDF page/encryption and DOCX entry/size/ratio limits; parser in a worker process with 10 s timeout; 200k-char text cap | — | **Mitigated** (BT 4.4, policy_validation) [was: Code review] | 4.4 / BT 4.4 |
+| D4 | Malicious upload files | T3 / E4 | L / M | 2 MB cap | No parse time or page limit; type taken from file name | Code review | 4.4 / BT 4.4 |
 
 ### 7.6 Kill switch and oversight
 

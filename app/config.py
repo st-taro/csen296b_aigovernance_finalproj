@@ -98,13 +98,6 @@ MAX_INPUT_CHARS = int(os.environ.get("MAX_INPUT_CHARS", "4000"))
 MAX_REQUEST_AMOUNT = float(os.environ.get("MAX_REQUEST_AMOUNT", "100000"))
 # Longest purchase window an uploaded policy may set (policy_validation).
 MAX_PURCHASE_WINDOW_DAYS = int(os.environ.get("MAX_PURCHASE_WINDOW_DAYS", "90"))
-# Hardened policy uploads (policy_validation, RT 4.4).
-POLICY_MAX_PDF_PAGES = int(os.environ.get("POLICY_MAX_PDF_PAGES", "50"))
-POLICY_MAX_DOCX_ENTRIES = int(os.environ.get("POLICY_MAX_DOCX_ENTRIES", "1000"))
-POLICY_MAX_DOCX_UNZIPPED = int(os.environ.get("POLICY_MAX_DOCX_UNZIPPED", str(20 * 1024 * 1024)))
-POLICY_MAX_COMPRESSION_RATIO = int(os.environ.get("POLICY_MAX_COMPRESSION_RATIO", "100"))
-POLICY_PARSE_TIMEOUT_SECONDS = float(os.environ.get("POLICY_PARSE_TIMEOUT_SECONDS", "10"))
-POLICY_MAX_TEXT_CHARS = int(os.environ.get("POLICY_MAX_TEXT_CHARS", "200000"))
 
 # HMAC master key for inter-agent bus messages (ASI07). Each sender signs with
 # its own key derived from this one (see app/bus.py). If BUS_SECRET is unset or

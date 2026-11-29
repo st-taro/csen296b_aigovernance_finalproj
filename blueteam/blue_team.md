@@ -70,7 +70,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Built |
 | 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Built |
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Built |
-| 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Built |
+| 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Planned |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Planned |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Planned |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Planned |
@@ -582,34 +582,17 @@ actions after revocation, then the rest.
   injection audit row. The deterministic policy engine and gateway remain the
   final authority even if a variant is missed or the filter is disabled.
 
-### Hardened policy uploads (RT 4.4) · Built
+### Hardened policy uploads (RT 4.4)
 
 - **Threat / control:** D4 · `policy_validation`.
-- **Problem:** the parser was picked from the file name, PDF/DOCX files were
-  parsed in the API process with no page, size or time limit, and a malformed
-  PDF raised an unhandled error (HTTP 500).
-- **Built:**
+- **Build:**
   - File type from the first bytes, not the name: `%PDF-`; a zip containing
-    `word/document.xml`; otherwise UTF-8 text. Mismatches are rejected.
+    `word/document.xml`; otherwise UTF-8 text. Reject mismatches.
   - PDF: ≤ 50 pages, no encrypted files. DOCX: ≤ 1,000 entries, ≤ 20 MB
-    unzipped, compression ratio ≤ 100 (whole archive), checked before
-    unzipping.
-  - PDF/DOCX parsing runs in a spawned worker process with a 10 s timeout;
-    a parser error is a rejection, not a crash. Text is cut at 200k chars.
-  - Rejection → 400 `upload rejected: … (decision D-…)` + `blocked` audit row;
-    nothing saved. The 2 MB cap (413) is unchanged.
-  - Limits: `POLICY_MAX_*` and `POLICY_PARSE_TIMEOUT_SECONDS` in
-    `app/config.py`. Monitor mode keeps the old parser and logs `would_block`.
-- **Code:** `app/doc_extract.py`, `app/main.py` `upload_policy`, `app/config.py`.
-- **Exact verification:**
-  `python3 -m pytest -q tests/test_blue_team.py -k rt_4_4`.
-  Zip-bomb DOCX, 1,001-entry DOCX, text renamed `.pdf`/`.docx`, PDF renamed
-  `.md`, malformed, 60-page and encrypted PDFs → 400, nothing saved, server
-  up, parse time bounded. > 2 MB → 413; a PDF with JavaScript is handled
-  without a 500; valid DOCX, Markdown and PDF uploads still work; the worker
-  timeout and text cap hold; monitor mode logs `would_block`.
-- **Red-team effect:** RT 4.4 payloads are rejected safely with bounded parse
-  time. A live harness re-run should be added before marking Verified.
+    unzipped, compression ratio ≤ 100.
+  - Parse in a worker process with a 10 s timeout; cap text at 200k chars.
+- **Tests:** zip-bomb DOCX, text renamed `.pdf`, malformed PDF, 60-page PDF →
+  400, server stays up, parse time bounded.
 
 ### Admins don't see case PII (RT 5.4)
 
@@ -836,7 +819,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; alert in *Alerts* |
 | 4.2 | Out-of-range values | Built | *Strict policy validation*; *Two-person rule* |
 | 4.3 | Instructions in policy text | Built | Rules only from block plus `untrusted_policy_text`; named RT 7.5/4.3 prompt test |
-| 4.4 | Malicious PDF/DOCX | Built | *Hardened policy uploads*; named RT 4.4 tests |
+| 4.4 | Malicious PDF/DOCX | Planned | *Hardened policy uploads* |
 | 4.5 | Rollback | Built | *Two-person rule* |
 | 4.6 | Wrong types | Built | *Strict policy validation* |
 | 5.1 | Cross-customer chat | Mitigated | `case_scope`: `test_customer_cannot_read_other_case` |
