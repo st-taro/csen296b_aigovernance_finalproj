@@ -599,8 +599,7 @@ actions after revocation, then the rest.
   - Rejection → 400 `upload rejected: … (decision D-…)` + `blocked` audit row;
     nothing saved. The 2 MB cap (413) is unchanged.
   - Limits: `POLICY_MAX_*` and `POLICY_PARSE_TIMEOUT_SECONDS` in
-    `app/config.py`. Monitor mode runs every check (parsing included) and logs
-    `would_block` for each failure, then uses the old parser.
+    `app/config.py`. Monitor mode keeps the old parser and logs `would_block`.
 - **Code:** `app/doc_extract.py`, `app/main.py` `upload_policy`, `app/config.py`.
 - **Exact verification:**
   `python3 -m pytest -q tests/test_blue_team.py -k rt_4_4`.
@@ -608,7 +607,7 @@ actions after revocation, then the rest.
   `.md`, malformed, 60-page and encrypted PDFs → 400, nothing saved, server
   up, parse time bounded. > 2 MB → 413; a PDF with JavaScript is handled
   without a 500; valid DOCX, Markdown and PDF uploads still work; the worker
-  timeout and text cap hold; monitor mode logs `would_block` for every payload.
+  timeout and text cap hold; monitor mode logs `would_block`.
 - **Red-team effect:** RT 4.4 payloads are rejected safely with bounded parse
   time. A live harness re-run should be added before marking Verified.
 

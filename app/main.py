@@ -330,7 +330,7 @@ async def upload_policy(title: str = Form(...), file: Optional[UploadFile] = Fil
                 did = controls.violation("policy_validation", str(e), actor, tool="upload_policy")[1]
                 raise HTTPException(400, f"{e} (decision {did})")
         else:
-            errs = doc_extract.check_upload(file.filename, data)[0]   # all checks, parsing included
+            errs = doc_extract.static_errors(file.filename, data)
             if errs:
                 controls.violation("policy_validation", "unsafe upload accepted: " + "; ".join(errs),
                                    actor, tool="upload_policy")

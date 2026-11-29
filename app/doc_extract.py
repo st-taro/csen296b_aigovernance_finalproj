@@ -104,28 +104,17 @@ def run_isolated(func, args, timeout: float):
             raise UploadRejected(f"parsing timed out after {timeout:g} s")
 
 
-def check_upload(filename: str, data: bytes):
-    """Run every check, parsing included. Returns (errors, text); text is None
-    when there are errors. Used by enforce and monitor mode alike."""
-    errors = static_errors(filename, data)
-    if errors:
-        return errors, None
-    kind = sniff_type(data)
-    if kind == "text":
-        return [], data.decode("utf-8")[:config.POLICY_MAX_TEXT_CHARS]
-    try:
-        status, text = run_isolated(_parse, (kind, data, config.POLICY_MAX_PDF_PAGES),
-                                    config.POLICY_PARSE_TIMEOUT_SECONDS)
-    except UploadRejected as e:
-        return e.errors, None
-    if status != "ok":
-        return [text], None
-    return [], text[:config.POLICY_MAX_TEXT_CHARS]
-
-
 def safe_extract_text(filename: str, data: bytes) -> str:
     """Hardened extraction. Raises UploadRejected with readable reasons."""
-    errors, text = check_upload(filename, data)
+    errors = static_errors(filename, data)
     if errors:
         raise UploadRejected(errors)
-    return text
+    kind = sniff_type(data)
+    if kind == "text":
+        text = data.decode("utf-8")
+    else:
+        status, text = run_isolated(_parse, (kind, data, config.POLICY_MAX_PDF_PAGES),
+                                    config.POLICY_PARSE_TIMEOUT_SECONDS)
+        if status != "ok":
+            raise UploadRejected(text)
+    return text[:config.POLICY_MAX_TEXT_CHARS]
