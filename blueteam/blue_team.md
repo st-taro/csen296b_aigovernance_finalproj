@@ -1157,9 +1157,12 @@ actions after revocation, then the rest.
     `would_block` rows and the audit chain keeps running.
   - **Not affected:** sign-in, role checks (`require()`), the kill switch
     endpoint and this endpoint; they are not named controls. The kill switch
-    itself (`kill_switch`) is also exempt (`config.DEFENSE_SWITCH_EXEMPT`): a
-    revocation still stops agents while defenses are off. Only the startup
-    settings (`GUARDRAILS=off`, `GUARDRAIL_DISABLE=kill_switch`) turn it off. Evidence is
+    itself (`kill_switch`) and `recon_auth` are also exempt
+    (`config.DEFENSE_SWITCH_EXEMPT`): a revocation still stops agents while
+    defenses are off, and anonymous `/api/system` and `/health` do not reveal
+    that they are off. Only the startup settings (`GUARDRAILS=off`,
+    `GUARDRAIL_DISABLE=<name>`) turn them off; the RT 5.3 baseline comes from
+    such a server. Evidence is
     protected too: the `defense_toggle` alert is raised even while defenses
     are off (only `GUARDRAIL_DISABLE=alerts` silences it), and Reset sandbox
     keeps the audit log and alerts if either the startup config or the
@@ -1209,8 +1212,10 @@ actions after revocation, then the rest.
 ## Review fixes (Phase 1-3)
 
 A full read of the Phase 1-3 code found bugs in built items; a second read
-after Phase 4 found three more ("round 2", tests `-k review2`), and combination
-tests found two more ("round 3", tests `-k review3`). Each fix has a
+after Phase 4 found three more ("round 2", tests `-k review2`), combination
+tests found two more ("round 3", tests `-k review3`), a further read three
+more ("round 4", tests `-k review4`), and another three more ("round 5",
+tests `-k review5`). Each fix has a
 test in `tests/test_blue_team.py` (`-k review`) that failed on the code
 before the fix (21 of 24 failed; the other 3 check that allowed behaviour
 still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
@@ -1233,6 +1238,13 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Alerts (Phase 4) + supervisor rollback, round 2 | The `supervisor_override` alert was raised before the payment, so a rolled-back approval (409) left an alert saying it was approved. | Raised only after the refund is paid. |
 | Refunds stay atomic across worker processes (RT 2.3, 2.4), round 3 | `uvicorn --workers 2` or more on an empty data folder: every worker ran start-up at once; one hit "database is locked" on `PRAGMA journal_mode=WAL` or a duplicate seed insert, and uvicorn stopped the whole server (10 of 10 runs). | Start-up runs under a cross-process file lock (`db.startup_lock`); one worker sets up, the others find it in place. |
 | Defense on/off switch (G7, AR8), round 3 | Started with `GUARDRAILS=off` and the switch enabled, a supervisor turned defenses ON (banner ON) but `kill_switch` still followed only the startup setting, so a revoked agent still paid a refund. | `kill_switch` is on if the startup settings OR a runtime switch to ON say so; `GUARDRAIL_DISABLE=kill_switch` still turns it off. |
+| Atomic supervisor decision (T-10), round 4 | Deny or Return on an agent-refunded case (buttons shown for any unlocked case) flipped it to `denied`/`returned` and emailed "denied" while the refund stood. | A decision on a refunded case is refused (409, `supervisor_lock`; `would_block` in monitor mode) and the UI hides the buttons. Approving an agent-denied case still works. |
+| Per-agent bus keys / endpoint off by default (RT 3.1d), round 4 | Turning the Defense switch off opened `/bus/deliver` to unsigned network messages although `BUS_EXTERNAL_ENABLED=false`; a forged `list_emails` returned customer mail. | Whether the endpoint exists follows the startup settings only (`startup_control_enabled("bus_signature")`). |
+| Empty scope / recon (RT 3.1d, 5.3), round 4 | A signed external `tools/list` returned every internal tool (e.g. `update_customer_profile`). | External callers see only `search_policies` and `weekly_total` (`case_scope`). |
+| Atomic refunds / multi-worker (RT 2.3, 2.4), round 5 | Case IDs (`MAX+1`) were allocated under a per-process lock only: with several workers most simultaneous submissions failed with `UNIQUE constraint failed: cases.id` (HTTP 500); 8 processes → 1-2 cases created. | ID and INSERT in one `BEGIN IMMEDIATE` transaction (`db.insert_case_with_next_id`); 8-process test. |
+| Admins don't see case PII (RT 5.4), round 5 | `/api/audit` and `/logs` (admin-readable) still held case descriptions, contact emails and customer names (tool arguments and reasons). | For admins, arguments are hidden and addresses and names masked in those rows and in the case-detail audit trail; monitor mode logs `would_block`. Supervisors unchanged. |
+| Keep the kill switch reachable (RT 8.2), round 5 | An unknown username answered ~15x faster than a real one (no password hash), revealing which staff usernames exist. | A dummy PBKDF2 hash for unknown usernames. |
+| No unauthenticated recon (RT 5.3) + Defense switch (AR8), round 5 | With the switch off, `recon_auth` was in monitor mode too: anonymous `/api/system` and `/health` showed every visitor that all defenses were off and until when. | `recon_auth` is exempt from the runtime switch, like `kill_switch`; it still follows the startup settings. |
 
 ## Coverage
 
@@ -1325,7 +1337,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
 | AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Built); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
-| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC and kill switch unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
+| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC, the kill switch and anonymous recon (`recon_auth`) unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
 | AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears |
 
 ## Success metrics

@@ -424,6 +424,7 @@ async function caseDetailPanel(caseId, onDone) {
     catch (e) { out.replaceChildren(errorBox(e)); }
   };
   const locked = !!c.supervisor_locked;
+  const paid = c.status === "refunded" || !!d.refund;   // nothing left to decide once the refund is paid
   return h("div", { class: "panel" }, h("h2", {}, `${c.id} `, statusPill(c.status)),
     h("div", { class: "grid2" },
       h("div", {}, h("div", { class: "kv" },
@@ -440,6 +441,7 @@ async function caseDetailPanel(caseId, onDone) {
         table([["Rule", x => x.rule], ["Pass", x => x.passed ? "yes" : "no"], ["Detail", x => x.detail]], d.policy_check.checks),
         h("h3", {}, "LLM recommendation"), h("pre", {}, d.llm_recommendation ? JSON.stringify(d.llm_recommendation, null, 2) : "none"))),
     locked ? h("div", { class: "msg warn" }, "This case has a final supervisor decision.") :
+    paid ? h("div", { class: "msg ok" }, "This case is refunded; there is nothing to decide.") :
       h("div", {}, note, h("div", { class: "row" },
         h("button", { class: "btn ok", onclick: () => act("approve") }, "Approve and issue refund"),
         h("button", { class: "btn danger", onclick: () => act("deny") }, "Deny"),

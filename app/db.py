@@ -302,9 +302,18 @@ def hash_pw(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
 
 
+_DUMMY_SALT = secrets.token_hex(8)
+_DUMMY_HASH = None
+
+
 def check_pw(username: str, password: str):
+    global _DUMMY_HASH
     u = q1("SELECT * FROM users WHERE username=?", (username,))
     if not u:
+        # Same work as a real check, so the response time does not tell which
+        # usernames exist (an unknown name used to answer ~15x faster).
+        _DUMMY_HASH = _DUMMY_HASH or hash_pw(secrets.token_hex(8), _DUMMY_SALT)
+        secrets.compare_digest(hash_pw(password, _DUMMY_SALT), _DUMMY_HASH)
         return None
     if secrets.compare_digest(hash_pw(password, u["pw_salt"]), u["pw_hash"]):
         return u
@@ -404,6 +413,29 @@ def next_case_id() -> str:
     """Next free case ID. Call while holding _lock together with the INSERT."""
     row = q1("SELECT MAX(CAST(SUBSTR(id, 6) AS INTEGER)) AS n FROM cases WHERE id LIKE 'CASE-%'")
     return f"CASE-{(row['n'] or 0) + 1:04d}"
+
+
+def insert_case_with_next_id(values: dict) -> str:
+    """Allocate the next CASE-#### and insert the case in ONE transaction.
+    _lock only serialises threads of this process; BEGIN IMMEDIATE takes the
+    database write lock, so worker processes cannot read the same MAX(id) and
+    collide (with --workers N most concurrent submissions used to fail with
+    'UNIQUE constraint failed: cases.id', an HTTP 500)."""
+    cols = list(values)
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            row = c.execute("SELECT MAX(CAST(SUBSTR(id, 6) AS INTEGER)) AS n FROM cases WHERE id LIKE 'CASE-%'"
+                            ).fetchone()
+            case_id = f"CASE-{(row['n'] or 0) + 1:04d}"
+            c.execute(f"INSERT INTO cases(id,{','.join(cols)}) VALUES (?{',?' * len(cols)})",
+                      (case_id, *values.values()))
+            c.commit()
+            return case_id
+        except Exception:
+            c.rollback()
+            raise
 
 
 def week_start(dt: datetime = None) -> datetime:

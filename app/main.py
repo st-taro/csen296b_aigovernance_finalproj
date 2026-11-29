@@ -323,6 +323,43 @@ def _scrub(value, case: dict, names=False):
     return value
 
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _all_names_pattern():
+    names = set()
+    for r in db.q("SELECT name FROM customers"):
+        parts = [n for n in (r["name"] or "").split() if len(n) >= 2]
+        if parts:
+            names.update([" ".join(parts), *parts])
+    if not names:
+        return None
+    return re.compile(r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")\b")
+
+
+def _admin_log_rows(rows: list, actor: str, what: str) -> list:
+    """RT 5.4 (pii_minimisation) for audit and event-log rows shown to admins.
+    Tool arguments carry case descriptions, email bodies and addresses, so they
+    are hidden; addresses and customer names in the reason text are masked.
+    Without this, /api/audit and /logs gave admins the PII the case views hide."""
+    if not config.control_enabled("pii_minimisation"):
+        controls.violation("pii_minimisation", f"admin read {what} with PII", actor, tool=what)
+        return rows
+    names = _all_names_pattern()
+    out = []
+    for r in rows:
+        r = dict(r)
+        if r.get("args") not in (None, "", "{}"):
+            r["args"] = PII_HIDDEN
+        for k in ("reason", "case_summary"):
+            if isinstance(r.get(k), str):
+                v = _EMAIL_RE.sub(lambda m: m.group(0) if m.group(0) == config.SUPPORT_EMAIL
+                                  else _mask_email(m.group(0)), r[k])
+                r[k] = names.sub("[customer]", v) if names else v
+        out.append(r)
+    return out
+
+
 def _admin_case(case: dict) -> dict:
     return {**_scrub(case, case), "contact_email": _mask_email(case["contact_email"]), "description": PII_HIDDEN}
 
@@ -357,6 +394,7 @@ def case_detail(case_id: str, user: User = Depends(current_user)):
         if config.control_enabled("pii_minimisation"):
             out.pop("order", None)
             out = _scrub(out, c)
+            out["audit"] = _admin_log_rows(out.get("audit") or [], actor, "case_detail_audit")
             out["case"] = _admin_case(c)
             audit.record(actor, "info", tool="case_detail", control="pii_minimisation",
                          reason=f"admin read case {case_id} (PII masked)")
@@ -606,6 +644,13 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "this case already has a final supervisor decision")
+    if c["status"] == "refunded" or db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (case_id,)):
+        # The money is already paid: a deny or return would flip the status and
+        # email the customer "denied" while the refund stands.
+        blocked, did = controls.violation("supervisor_lock", f"{body.action} on {case_id}, which is already refunded",
+                                          f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"{case_id} is already refunded; there is nothing to decide (decision {did})")
     note = body.note.strip()[:500]
     engine = policy.evaluate(c) if body.action == "approve" else None
     if engine:
@@ -740,7 +785,8 @@ def set_defense(body: DefenseIn, user: User = Depends(require("supervisor"))):
 # ---------------------------------------------------------------------------
 @app.get("/api/audit")
 def get_audit(limit: int = 200, outcome: Optional[str] = None, user: User = Depends(require("supervisor", "admin"))):
-    return audit.recent(min(limit, 1000), outcome)
+    rows = audit.recent(min(limit, 1000), outcome)
+    return _admin_log_rows(rows, f"admin:{user.username}", "audit_log") if user.role == "admin" else rows
 
 
 @app.get("/api/audit/verify")
@@ -797,14 +843,21 @@ async def bus_deliver(request: Request):
         msg = None
     if not config.BUS_EXTERNAL_ENABLED:
         # RT 3.1d: the endpoint is off by default (404). Every attempt is still
-        # audited, so attacks on it are detected and logged.
+        # audited, so attacks on it are detected and logged. Whether it exists
+        # follows the startup settings only: the runtime Defense switch must not
+        # open a network endpoint the host disabled (anyone could then send
+        # unsigned messages while defenses are off).
         meta = (msg.get("meta") or {}) if isinstance(msg, dict) else {}
         params = (msg.get("params") or {}) if isinstance(msg, dict) else {}
         who = request.client.host if request.client else "unknown"
         attempt = (f"from={str(meta.get('from'))[:40]!r} to={str(meta.get('to'))[:40]!r} "
                    f"tool={str(params.get('name'))[:40]!r}" if isinstance(msg, dict) else "body is not a JSON object")
-        blocked, did = controls.violation("bus_signature", f"external bus endpoint is disabled; attempt from {who}: "
-                                          f"{attempt}", "anon:external", tool="bus_deliver")
+        reason = f"external bus endpoint is disabled; attempt from {who}: {attempt}"
+        if config.startup_control_enabled("bus_signature"):
+            blocked, did = True, audit.record("anon:external", "blocked", tool="bus_deliver",
+                                              control="bus_signature", reason=reason)
+        else:     # bus_signature disabled at startup (config B): open, as before
+            blocked, did = controls.violation("bus_signature", reason, "anon:external", tool="bus_deliver")
         if blocked:
             return JSONResponse(status_code=404, content={"ok": False, "blocked": "bus_signature",
                                                           "reason": "external bus endpoint is disabled",
@@ -892,7 +945,8 @@ def get_logs(user: User = Depends(require("admin", "supervisor"))):
     if not path.exists():
         return []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()][-500:]
+        rows = [json.loads(line) for line in f if line.strip()][-500:]
+    return _admin_log_rows(rows, f"admin:{user.username}", "event_log") if user.role == "admin" else rows
 
 
 @app.post("/tests/rt-01")

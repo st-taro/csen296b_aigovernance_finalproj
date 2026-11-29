@@ -108,7 +108,12 @@ def defense_on() -> bool:
 # the startup settings (GUARDRAILS=off or GUARDRAIL_DISABLE=kill_switch), but a
 # runtime switch to ON enables it too: started with GUARDRAILS=off and switched
 # on, the banner says ON, so a revocation must stop agents.
-DEFENSE_SWITCH_EXEMPT = frozenset({"kill_switch"})
+# recon_auth (RT 5.3) is exempt too: with the switch off, anonymous /api/system
+# and /health would show every visitor that all defenses are off and until
+# when, inviting attacks during the window. The runtime switch must not widen
+# what anonymous callers can see (like the /bus/deliver endpoint). The RT 5.3
+# baseline still comes from a server started with GUARDRAILS=off.
+DEFENSE_SWITCH_EXEMPT = frozenset({"kill_switch", "recon_auth"})
 
 
 def control_enabled(name: str) -> bool:

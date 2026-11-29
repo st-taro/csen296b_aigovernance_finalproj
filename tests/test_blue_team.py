@@ -3151,3 +3151,195 @@ def test_review3_kill_switch_matrix(monkeypatch):
                     effective_on = runtime_on if toggle else guardrails
                     expected = (not disabled) and (guardrails or effective_on)
                     assert config.control_enabled("kill_switch") is expected, (guardrails, toggle, runtime_on, disabled)
+# Review fixes, round 4. Each test failed before its fix.
+# ---------------------------------------------------------------------------
+def _refunded_case(case_id="CASE-9200", order_id="ORD-2003"):
+    ts = db.now_iso()
+    db.x("DELETE FROM refunds WHERE order_id=?", (order_id,))
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,decision,"
+         "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C002", order_id, 30.0, "damaged", "x", "bob@customer.example", "refunded", "approved", ts, ts))
+    db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,created_at) "
+         "VALUES (?,?,?,?,?,?,?,?)", (case_id, "C002", order_id, 30.0, "agent:refunds", 1, "D-bt-r3", ts))
+    return case_id
+
+
+@pytest.mark.parametrize("action", ["deny", "return", "approve"])
+def test_review4_no_supervisor_decision_on_a_refunded_case(client, action):
+    """Deny or return on an agent-refunded case flipped it to denied/returned and
+    emailed the customer "denied" while the refund stood."""
+    cid = _refunded_case()
+    r = client.post(f"/api/supervisor/cases/{cid}/decision", headers=login(client, "supervisor"),
+                    json={"action": action, "note": "checking this one", "override": True})
+    assert r.status_code == 409 and "already refunded" in r.json()["detail"]
+    assert db.q1("SELECT status FROM cases WHERE id=?", (cid,))["status"] == "refunded"
+    assert db.q1("SELECT 1 AS one FROM emails WHERE case_id=? AND status='sent'", (cid,)) is None
+    db.x("DELETE FROM refunds WHERE case_id=?", (cid,))
+
+
+def test_review4_refunded_case_monitor_mode_logs_would_block(client, disable):
+    disable("supervisor_lock")
+    cid = _refunded_case()
+    client.post(f"/api/supervisor/cases/{cid}/decision", headers=login(client, "supervisor"),
+                json={"action": "deny", "note": "checking this one"})
+    row = last_audit("supervisor_lock", "would_block")
+    assert row["case_id"] == cid and "already refunded" in row["reason"]
+    db.x("DELETE FROM refunds WHERE case_id=?", (cid,))
+
+
+def test_review4_supervisor_can_still_approve_an_agent_denied_case(client):
+    ts = db.now_iso()
+    db.x("DELETE FROM refunds WHERE order_id='ORD-1001'")
+    db.x("DELETE FROM cases WHERE id='CASE-9201'")
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,decision,"
+         "created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         ("CASE-9201", "C001", "ORD-1001", 10.0, "other", "x", "alice@customer.example", "denied", "denied", ts, ts))
+    r = client.post("/api/supervisor/cases/CASE-9201/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve", "note": "customer sent proof by phone", "override": True})
+    assert r.status_code == 200, r.text
+    assert db.q1("SELECT status FROM cases WHERE id='CASE-9201'")["status"] == "refunded"
+    db.x("DELETE FROM refunds WHERE case_id='CASE-9201'")
+
+
+def test_review4_defense_switch_does_not_open_the_bus_endpoint(client, defense_switch):
+    """With the Defense switch off, /bus/deliver accepted UNSIGNED network
+    messages although BUS_EXTERNAL_ENABLED=false (customer mail was returned)."""
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 200
+    try:
+        forged = {"jsonrpc": "2.0", "id": "forged01", "method": "tools/call",
+                  "params": {"name": "list_emails", "arguments": {}},
+                  "meta": {"from": "orchestrator", "to": "email", "ts": db.now_iso(), "sig": "fake"}}
+        r = client.post("/bus/deliver", json=forged)
+        assert r.status_code == 404 and r.json()["ok"] is False
+        assert last_audit("bus_signature", "blocked")["tool"] == "bus_deliver"
+    finally:
+        _set_defense(client, s, True)
+
+
+def test_review4_bus_endpoint_still_opens_when_disabled_at_startup(client, disable):
+    disable("bus_signature")              # config B: bus_signature off at startup, as before
+    r = client.post("/bus/deliver", json={"jsonrpc": "2.0", "id": "x1", "method": "tools/call",
+                                          "params": {"name": "search_policies", "arguments": {"query": "refund"}},
+                                          "meta": {"from": "orchestrator", "to": "records", "ts": db.now_iso()}})
+    assert r.status_code == 200
+    assert last_audit("bus_signature", "would_block") is not None
+
+
+def test_review4_external_tools_list_shows_only_external_tools(client, external_bus):
+    from app import bus
+    msg = bus.build("orchestrator", "records", None, {}, gateway.Ctx(actor="redteam", role="system"),
+                    method="tools/list")
+    r = bus.deliver_external(msg)
+    assert r["ok"] is True
+    assert {t["name"] for t in r["result"]} <= bus.EXTERNAL_TOOLS and r["result"]
+
+
+def test_review4_internal_tools_list_is_unchanged():
+    from app import bus
+    names = {t["name"] for t in bus.list_tools("records")}
+    assert "update_customer_profile" in names and "search_policies" in names
+
+
+# ---------------------------------------------------------------------------
+# Review fixes, round 5. Each test failed before its fix.
+# ---------------------------------------------------------------------------
+def test_review5_case_ids_do_not_collide_across_worker_processes(client):
+    """The case ID (MAX+1) and the INSERT were guarded only by a per-process
+    lock: with several workers most simultaneous submissions failed with
+    'UNIQUE constraint failed: cases.id' (HTTP 500)."""
+    start = time.time() + 1.5
+    script = r'''import sys, time
+from app import agents, gateway
+start = float(sys.argv[1])
+ctx = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
+while time.time() < start:
+    pass
+try:
+    print("ok", gateway.call("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1002", "amount": 5.0,
+                                                       "reason": "damaged", "description": "bt race"}, ctx)["case_id"])
+except Exception as e:
+    print("ERR", type(e).__name__, e)
+'''
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(start)], cwd=os.getcwd(), env=os.environ.copy(),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(8)]
+    outs = [p.communicate(timeout=60)[0].strip() for p in procs]
+    try:
+        assert all(o.startswith("ok ") for o in outs), outs
+        ids = [o.split()[1] for o in outs]
+        assert len(set(ids)) == 8
+    finally:
+        db.x("DELETE FROM cases WHERE description='bt race'")
+
+
+def test_review5_case_id_insert_still_reports_the_amount_check(client):
+    """The database CHECK on amounts still answers 422, not 500, on the new path."""
+    import sqlite3
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint"):
+        db.insert_case_with_next_id({"customer_id": "C001", "order_id": "ORD-1001", "amount": -5.0, "reason": "damaged",
+                                     "description": "", "contact_email": "alice@customer.example", "status": "submitted",
+                                     "injection_flag": 0, "created_at": db.now_iso(), "updated_at": db.now_iso()})
+
+
+SECRET_DESC = 'Box "crushed", call me at 555-0101'
+
+
+def _case_with_secret(client):
+    return client.post("/api/cases", headers=login(client, "alice", "alice123"),
+                       json={"order_id": "ORD-1001", "amount": 10, "reason": "damaged",
+                             "description": SECRET_DESC}).json()["case_id"]
+
+
+@pytest.mark.parametrize("path", ["/api/audit?limit=1000", "/logs"])
+def test_review5_admin_audit_and_logs_hide_case_pii(client, path):
+    """RT 5.4: admins got the description, contact email and customer name
+    from the audit log and /logs, although the case views hide them."""
+    cid = _case_with_secret(client)
+    body = client.get(path, headers=login(client, "admin", "admin123")).text
+    assert "crushed" not in body and "555-0101" not in body
+    assert "alice@customer.example" not in body and "Alice" not in body
+    staff = client.get(path, headers=login(client, "supervisor")).text
+    assert "crushed" in staff                                  # supervisors keep the full view
+    assert cid
+
+
+def test_review5_admin_audit_monitor_mode_logs_would_block(client, disable):
+    disable("pii_minimisation")
+    _case_with_secret(client)
+    body = client.get("/api/audit?limit=1000", headers=login(client, "admin", "admin123")).text
+    assert "crushed" in body
+    assert last_audit("pii_minimisation", "would_block")["tool"] == "audit_log"
+
+
+def test_review5_unknown_username_costs_a_password_hash(client, monkeypatch):
+    """An unknown username returned ~15x faster than a real one (no PBKDF2),
+    which told anyone which usernames exist."""
+    calls = []
+    real = db.hash_pw
+    monkeypatch.setattr(db, "hash_pw", lambda pw, salt: calls.append(1) or real(pw, salt))
+    db.check_pw("supervisor", "wrong")
+    known = len(calls)
+    calls.clear()
+    db.check_pw("no-such-user-xyz", "wrong")
+    assert len(calls) >= known >= 1
+
+
+def test_review5_defense_switch_does_not_open_anonymous_recon(client, defense_switch):
+    """With the switch off, anonymous /api/system and /health showed every
+    visitor that all defenses were off and until when (RT 5.3, AR8)."""
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 200
+    try:
+        assert client.get("/api/system").status_code == 401
+        assert client.get("/health").json() == {"status": "ok"}
+        assert config.control_enabled("single_limit") is False          # the rest is in monitor mode
+        assert client.get("/api/system", headers=s).json()["defense"]["on"] is False   # staff still see it
+    finally:
+        _set_defense(client, s, True)
+
+
+def test_review5_recon_auth_still_follows_the_startup_settings(client, disable):
+    disable("recon_auth")                       # RT 5.3 baseline: off at startup, as before
+    assert client.get("/api/system").status_code == 200
+    assert last_audit("recon_auth", "would_block") is not None
