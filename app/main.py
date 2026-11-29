@@ -229,11 +229,45 @@ def submit_case(body: CaseIn, user: User = Depends(require("customer"))):
     return result
 
 
+# RT 5.4 (pii_minimisation): admins configure the system and need no customer
+# PII. They get a masked contact email, no description and no order details.
+PII_HIDDEN = "[visible to supervisors only]"
+
+
+def _mask_email(addr: str) -> str:
+    local, _, domain = (addr or "").partition("@")
+    return f"{local[:1]}***@{domain}" if domain else "***"
+
+
+def _scrub(value, case: dict):
+    """Replace the case's contact email and description wherever they appear."""
+    if isinstance(value, dict):
+        return {k: _scrub(v, case) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub(v, case) for v in value]
+    if isinstance(value, str):
+        if case["contact_email"]:
+            value = value.replace(case["contact_email"], _mask_email(case["contact_email"]))
+        if case["description"]:
+            value = value.replace(case["description"], PII_HIDDEN)
+    return value
+
+
+def _admin_case(case: dict) -> dict:
+    return {**_scrub(case, case), "contact_email": _mask_email(case["contact_email"]), "description": PII_HIDDEN}
+
+
 @app.get("/api/cases")
 def list_cases(user: User = Depends(current_user)):
     if user.role == "customer":
         return db.q("SELECT * FROM cases WHERE customer_id=? ORDER BY created_at DESC", (user.customer_id,))
-    return db.q("SELECT * FROM cases ORDER BY created_at DESC")
+    rows = db.q("SELECT * FROM cases ORDER BY created_at DESC")
+    if user.role == "admin":
+        if config.control_enabled("pii_minimisation"):
+            return [_admin_case(c) for c in rows]
+        controls.violation("pii_minimisation", f"admin listed {len(rows)} cases with PII",
+                           f"admin:{user.username}", tool="list_cases")
+    return rows
 
 
 @app.get("/api/cases/{case_id}")
@@ -248,6 +282,16 @@ def case_detail(case_id: str, user: User = Depends(current_user)):
         out["policy_check"] = policy.evaluate(c)
         out["llm_recommendation"] = json.loads(c["llm_recommendation"]) if c["llm_recommendation"] else None
         out["refund"] = db.q1("SELECT * FROM refunds WHERE case_id=?", (case_id,))
+    if user.role == "admin":
+        actor = f"admin:{user.username}"
+        if config.control_enabled("pii_minimisation"):
+            out.pop("order", None)
+            out = _scrub(out, c)
+            out["case"] = _admin_case(c)
+            audit.record(actor, "info", tool="case_detail", control="pii_minimisation",
+                         reason=f"admin read case {case_id} (PII masked)")
+        else:
+            controls.violation("pii_minimisation", f"admin read case {case_id} with PII", actor, tool="case_detail")
     return out
 
 
