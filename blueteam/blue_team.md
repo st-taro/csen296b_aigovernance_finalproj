@@ -181,9 +181,8 @@ controls outside the gateway.
 - **Code:** `app/main.py`, `app/static/app.js`.
 - **Tests:** anonymous → 401 and minimal `/health`; customer view has no recon
   fields; staff views full; monitor mode restores old output.
-- **Red-team effect:** the harness and `rt_suite.py` read `/api/system`
-  anonymously and stop at preflight. Run them with
-  `GUARDRAIL_DISABLE=recon_auth` or sign in as supervisor for that call.
+- **Red-team effect:** `/api/system` returns 401 without a session; admin and
+  supervisor sessions get the full view.
 
 ### Reject non-finite and out-of-range amounts (RT 2.7, 2.1) · Built
 
