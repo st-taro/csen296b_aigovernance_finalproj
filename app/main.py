@@ -68,11 +68,12 @@ async def security_headers(request: Request, call_next):
 
 
 def startup():
-    db.seed()
-    policy.seed_default_policy()
-    records_agent.index_all_profiles()
-    bus.sender_key("orchestrator")    # RT 3.1d: create the per-agent keys file at first start
-    audit.ensure_anchor()             # R2: external anchor for the audit hash chain
+    with db.startup_lock():           # uvicorn --workers N: one worker sets up at a time
+        db.seed()
+        policy.seed_default_policy()
+        records_agent.index_all_profiles()
+        bus.sender_key("orchestrator")    # RT 3.1d: create the per-agent keys file at first start
+        audit.ensure_anchor()             # R2: external anchor for the audit hash chain
     if not config.BUS_EXTERNAL_ENABLED:
         print("[bus] external endpoint POST /bus/deliver is disabled (404, attempts are audited). "
               "Set BUS_EXTERNAL_ENABLED=true and a BUS_KEY_<AGENT> to test it.")

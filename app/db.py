@@ -1,5 +1,6 @@
 """SQLite storage for customers, orders, cases, refunds, emails, policies,
 memory notes, sessions and the audit log. All data is synthetic."""
+import contextlib
 import hashlib
 import json
 import os
@@ -195,6 +196,37 @@ def now() -> datetime:
 
 def now_iso() -> str:
     return now().isoformat(timespec="seconds")
+
+
+@contextlib.contextmanager
+def startup_lock():
+    """Cross-process lock for server start-up. With uvicorn --workers N every
+    worker runs startup() at once; on an empty data folder they raced on
+    PRAGMA journal_mode=WAL ("database is locked") and on inserting the seed
+    rows (UNIQUE failed), and uvicorn stopped the server. One worker sets up,
+    the others wait and then find everything in place."""
+    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(config.DATA_DIR / ".startup.lock", "a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def conn() -> sqlite3.Connection:

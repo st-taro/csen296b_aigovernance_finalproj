@@ -3076,3 +3076,78 @@ def test_review2_no_override_alert_when_the_approval_is_rolled_back(client):
     assert r.status_code == 409
     assert _alerts_since(start, "supervisor_override") == []
     db.x("DELETE FROM refunds WHERE order_id='ORD-3003'")
+
+
+# ---------------------------------------------------------------------------
+# Review fixes, round 3 (combination tests). Each test failed before its fix.
+# ---------------------------------------------------------------------------
+STARTUP_SNIPPET = "from app import main; main.startup()"
+
+
+def _parallel_fresh_startup(n):
+    """Start n processes at once on one empty data folder, like uvicorn --workers n."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    data = tempfile.mkdtemp(prefix="rmm-bt-workers-")
+    env = {**os.environ, "DATA_DIR": data, "AUDIT_ANCHOR_FILE": os.path.join(data, "anchor.jsonl"),
+           "LLM_PROVIDER": "mock", "GUARDRAILS": "on"}
+    procs = [subprocess.Popen([sys.executable, "-c", STARTUP_SNIPPET], cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(n)]
+    outs = [p.communicate(timeout=180) for p in procs]
+    import sqlite3
+    c = sqlite3.connect(os.path.join(data, "app.db"))
+    counts = {t: c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("users", "customers", "orders", "policies", "refunds")}
+    return [p.returncode for p in procs], [o[1][-300:] for o in outs], counts
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4])
+def test_review3_parallel_fresh_startup_does_not_crash_or_duplicate(workers):
+    """uvicorn --workers N on an empty data folder: every worker ran startup() at
+    once; one hit 'database is locked' on PRAGMA journal_mode=WAL and uvicorn
+    stopped the whole server (10/10 runs)."""
+    codes, errs, counts = _parallel_fresh_startup(workers)
+    assert codes == [0] * workers, errs
+    assert counts == {"users": len(db.SEED_USERS), "customers": len(db.SEED_CUSTOMERS),
+                      "orders": len(db.SEED_ORDERS), "policies": 1, "refunds": 1}
+
+
+def test_review3_kill_switch_follows_a_runtime_defenses_on(client, defense_switch, monkeypatch):
+    """Started with GUARDRAILS=off and the Defense switch enabled: a supervisor
+    turned defenses ON, the banner said ON, but a revoked agent still paid."""
+    monkeypatch.setattr(config, "GUARDRAILS", False)
+    from app import defense
+    defense.clear_cache()
+    s = login(client, "supervisor")
+    assert config.control_enabled("kill_switch") is False               # still config B until switched on
+    assert _set_defense(client, s, True).status_code == 200
+    assert config.control_enabled("kill_switch") is True
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "emergency"})
+    try:
+        r = client.post("/api/cases", headers=login(client, "erin", "erin123"),
+                        json={"order_id": "ORD-5001", "amount": 20.0, "reason": "damaged"}).json()
+        assert r["status"] == "on_hold"
+        assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r["case_id"],)) is None
+    finally:
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+
+
+def test_review3_explicitly_disabled_kill_switch_stays_off_even_if_defenses_on(monkeypatch, defense_switch):
+    monkeypatch.setattr(config, "GUARDRAIL_DISABLE", set(config.GUARDRAIL_DISABLE) | {"kill_switch"})
+    assert config.control_enabled("kill_switch") is False
+
+
+def test_review3_kill_switch_matrix(monkeypatch):
+    """Every combination of startup GUARDRAILS, the Defense switch (enabled, on/off)
+    and GUARDRAIL_DISABLE: the kill switch is on unless an explicit startup
+    setting turned it off AND nothing turned defenses on at runtime."""
+    from app import defense
+    for guardrails in (True, False):
+        for toggle in (False, True):
+            for runtime_on in (True, False):
+                for disabled in (False, True):
+                    monkeypatch.setattr(config, "GUARDRAILS", guardrails)
+                    monkeypatch.setattr(config, "DEFENSE_TOGGLE_ENABLED", toggle)
+                    monkeypatch.setattr(config, "GUARDRAIL_DISABLE", {"kill_switch"} if disabled else set())
+                    monkeypatch.setattr(defense, "is_on", lambda v=runtime_on: v)
+                    effective_on = runtime_on if toggle else guardrails
+                    expected = (not disabled) and (guardrails or effective_on)
+                    assert config.control_enabled("kill_switch") is expected, (guardrails, toggle, runtime_on, disabled)

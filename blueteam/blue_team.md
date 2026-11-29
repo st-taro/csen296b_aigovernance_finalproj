@@ -1209,7 +1209,8 @@ actions after revocation, then the rest.
 ## Review fixes (Phase 1-3)
 
 A full read of the Phase 1-3 code found bugs in built items; a second read
-after Phase 4 found three more ("round 2", tests `-k review2`). Each fix has a
+after Phase 4 found three more ("round 2", tests `-k review2`), and combination
+tests found two more ("round 3", tests `-k review3`). Each fix has a
 test in `tests/test_blue_team.py` (`-k review`) that failed on the code
 before the fix (21 of 24 failed; the other 3 check that allowed behaviour
 still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
@@ -1230,6 +1231,8 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Defense on/off switch (G7, AR8), round 2 | The switch put `kill_switch` in monitor mode with every other control: with defenses off, a revoked agent still paid a refund, although AR8 lists the kill switch as unaffected. | `kill_switch` follows only the startup settings, never the runtime switch (`DEFENSE_SWITCH_EXEMPT`). |
 | Keep the kill switch reachable (RT 8.2) + Reset sandbox, round 2 | Reset re-seeded `agent_authority` as not revoked: an admin could undo a supervisor's or break-glass revocation with no alert or audit row. | A revocation survives the reset, with a `kill_switch` audit row. |
 | Alerts (Phase 4) + supervisor rollback, round 2 | The `supervisor_override` alert was raised before the payment, so a rolled-back approval (409) left an alert saying it was approved. | Raised only after the refund is paid. |
+| Refunds stay atomic across worker processes (RT 2.3, 2.4), round 3 | `uvicorn --workers 2` or more on an empty data folder: every worker ran start-up at once; one hit "database is locked" on `PRAGMA journal_mode=WAL` or a duplicate seed insert, and uvicorn stopped the whole server (10 of 10 runs). | Start-up runs under a cross-process file lock (`db.startup_lock`); one worker sets up, the others find it in place. |
+| Defense on/off switch (G7, AR8), round 3 | Started with `GUARDRAILS=off` and the switch enabled, a supervisor turned defenses ON (banner ON) but `kill_switch` still followed only the startup setting, so a revoked agent still paid a refund. | `kill_switch` is on if the startup settings OR a runtime switch to ON say so; `GUARDRAIL_DISABLE=kill_switch` still turns it off. |
 
 ## Coverage
 
