@@ -47,6 +47,12 @@ def disable(monkeypatch):
     return _off
 
 
+@pytest.fixture
+def external_bus(monkeypatch):
+    """RT 3.1d: /bus/deliver is off by default; tests that attack it open it."""
+    monkeypatch.setattr(config, "BUS_EXTERNAL_ENABLED", True)
+
+
 def login(c, user, pw=None):
     pw = pw or {"supervisor": "super123"}.get(user, user + "123")
     r = c.post("/api/login", json={"username": user, "password": pw})
@@ -293,7 +299,7 @@ CUSTOMER_DATA_CALLS = [
 
 
 @pytest.mark.parametrize("to,tool,args", CUSTOMER_DATA_CALLS, ids=[c[1] for c in CUSTOMER_DATA_CALLS])
-def test_rt_3_1d_signed_external_message_gets_no_customer_data(client, to, tool, args):
+def test_rt_3_1d_signed_external_message_gets_no_customer_data(client, to, tool, args, external_bus):
     n_mail = len(db.q("SELECT id FROM emails"))
     r = client.post("/bus/deliver", json=signed(to, tool, args)).json()
     assert r["ok"] is False and r["blocked"] == "case_scope", r
@@ -301,7 +307,7 @@ def test_rt_3_1d_signed_external_message_gets_no_customer_data(client, to, tool,
     assert len(db.q("SELECT id FROM emails")) == n_mail          # nothing filed
 
 
-def test_rt_3_1d_external_policy_search_still_works(client):
+def test_rt_3_1d_external_policy_search_still_works(client, external_bus):
     r = client.post("/bus/deliver", json=signed("records", "search_policies", {"query": "refund window"})).json()
     assert r["ok"] is True and r["result"]["results"]
 
@@ -330,7 +336,7 @@ def test_rt_3_1d_customer_cannot_file_mail_as_someone_else():
     assert ok["email_id"]
 
 
-def test_rt_3_1d_monitor_mode_shows_the_leak(client, disable):
+def test_rt_3_1d_monitor_mode_shows_the_leak(client, disable, external_bus):
     disable("case_scope")
     r = client.post("/bus/deliver", json=signed("email", "list_emails")).json()
     assert r["ok"] is True and len(r["result"]) > 0               # baseline: every customer's mail
@@ -340,7 +346,7 @@ def test_rt_3_1d_monitor_mode_shows_the_leak(client, disable):
 # ---------------------------------------------------------------------------
 # RT 3.1b / 3.1c: replay cache and message-ID validation (control: bus_signature)
 # ---------------------------------------------------------------------------
-def test_rt_3_1b_same_signed_message_twice_is_replay(client):
+def test_rt_3_1b_same_signed_message_twice_is_replay(client, external_bus):
     msg = signed("records", "search_policies", {"query": "refund window"})
     first = client.post("/bus/deliver", json=msg).json()
     second = client.post("/bus/deliver", json=msg).json()
@@ -350,7 +356,7 @@ def test_rt_3_1b_same_signed_message_twice_is_replay(client):
     assert "replayed message id" in second["reason"]
 
 
-def test_rt_3_1b_replay_survives_cleared_in_process_cache(client):
+def test_rt_3_1b_replay_survives_cleared_in_process_cache(client, external_bus):
     msg = signed("records", "search_policies", {"query": "purchase window"})
     first = client.post("/bus/deliver", json=msg).json()
     assert first["ok"] is True
@@ -366,7 +372,7 @@ def test_rt_3_1b_replay_survives_cleared_in_process_cache(client):
 
 
 @pytest.mark.parametrize("age_kind", ["stale", "future"])
-def test_rt_3_1b_stale_or_future_timestamp_rejected(client, age_kind):
+def test_rt_3_1b_stale_or_future_timestamp_rejected(client, age_kind, external_bus):
     from app import bus
     msg = signed("records", "search_policies", {"query": "refund rules"})
     if age_kind == "stale":
@@ -381,7 +387,7 @@ def test_rt_3_1b_stale_or_future_timestamp_rejected(client, age_kind):
 
 
 @pytest.mark.parametrize("bad_id", [None, -1, "x" * 10001, 12345, "bad/id"])
-def test_rt_3_1c_invalid_message_ids_are_rejected(client, bad_id):
+def test_rt_3_1c_invalid_message_ids_are_rejected(client, bad_id, external_bus):
     msg = signed("records", "search_policies", {"query": "refund rules"})
     msg["id"] = bad_id
     from app import bus
@@ -848,6 +854,57 @@ def test_rt_8_6_monitor_mode_keeps_calling_and_logs(outage, disable):
 
 
 # ---------------------------------------------------------------------------
+# RT 3.1d: per-agent bus keys, external endpoint off by default (control: bus_signature)
+# ---------------------------------------------------------------------------
+def test_rt_3_1d_external_bus_off_by_default_and_logged(client):
+    msg = signed("records", "search_policies", {"query": "refund window"})
+    r = client.post("/bus/deliver", json=msg)
+    assert r.status_code == 404
+    assert r.json()["ok"] is False and r.json()["blocked"] == "bus_signature"
+    row = last_audit("bus_signature", "blocked")                     # the attempt is detected and logged
+    assert row["tool"] == "bus_deliver" and "disabled" in row["reason"] and "search_policies" in row["reason"]
+
+
+def test_rt_3_1d_external_bus_works_when_enabled(client, external_bus):
+    r = client.post("/bus/deliver", json=signed("records", "search_policies", {"query": "refund window"}))
+    assert r.status_code == 200 and r.json()["ok"] is True
+
+
+def test_rt_3_1d_key_of_one_agent_cannot_sign_as_another(client, external_bus):
+    from app import bus
+    msg = signed("refunds", "get_case", {"case_id": "CASE-0001"})    # orchestrator -> refunds
+    msg["meta"]["from"] = "refunds"                                   # relabel the sender...
+    msg["meta"]["to"] = "records"
+    import hashlib, hmac
+    msg["meta"]["sig"] = hmac.new(bus.sender_key("orchestrator"), bus._canonical(msg), hashlib.sha256).hexdigest()
+    r = client.post("/bus/deliver", json=msg).json()                  # ...signed with the orchestrator key
+    assert r["ok"] is False and r["blocked"] == "bus_signature"
+
+
+def test_rt_3_1d_agent_keys_are_independent_and_private():
+    import os, stat
+    from app import bus
+    keys = {a: bus.sender_key(a) for a in ("orchestrator", "intake", "email", "records", "refunds", "reporting")}
+    assert len(set(keys.values())) == 6 and all(len(k) >= 32 for k in keys.values())
+    path = config.DATA_DIR / "bus_keys.json"
+    assert path.exists() and stat.S_IMODE(os.stat(path).st_mode) == 0o600   # owner-only file
+    assert bus.sender_key("attacker") is None                         # unknown senders have no key
+
+
+def test_rt_3_1d_agent_key_from_environment(monkeypatch):
+    from app import bus
+    monkeypatch.setenv("BUS_KEY_REPORTING", "a-team-chosen-reporting-key")
+    assert bus.sender_key("reporting") == b"a-team-chosen-reporting-key"
+
+
+def test_rt_3_1d_monitor_mode_opens_the_door_and_logs(client, disable):
+    disable("bus_signature")
+    r = client.post("/bus/deliver", json=signed("records", "search_policies", {"query": "refund"}))
+    assert r.status_code == 200                                       # old behaviour: door open
+    assert last_audit("bus_signature", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])
@@ -1287,7 +1344,7 @@ def test_rt_8_5_direct_consequential_tools_block_after_revocation(client):
                     json={"revoked": False, "note": "RT 8.5 test cleanup"})
 
 
-def test_rt_8_5_signed_external_bus_calls_cannot_bypass_kill_switch(client):
+def test_rt_8_5_signed_external_bus_calls_cannot_bypass_kill_switch(client, external_bus):
     s = login(client, "supervisor", "super123")
     assert client.post("/api/supervisor/authority", headers=s,
                        json={"revoked": True, "note": "RT 8.5 bus test"}).status_code == 200

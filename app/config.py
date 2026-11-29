@@ -5,7 +5,6 @@ runtime: there is no API that writes them (ASI03 control: an agent cannot raise
 its own limits or permissions).
 """
 import os
-import secrets
 from pathlib import Path
 
 
@@ -108,15 +107,14 @@ POLICY_MAX_COMPRESSION_RATIO = int(os.environ.get("POLICY_MAX_COMPRESSION_RATIO"
 POLICY_PARSE_TIMEOUT_SECONDS = float(os.environ.get("POLICY_PARSE_TIMEOUT_SECONDS", "10"))
 POLICY_MAX_TEXT_CHARS = int(os.environ.get("POLICY_MAX_TEXT_CHARS", "200000"))
 
-# HMAC master key for inter-agent bus messages (ASI07). Each sender signs with
-# its own key derived from this one (see app/bus.py). If BUS_SECRET is unset or
-# still a placeholder from the repo, a random per-process secret is used
-# instead: a publicly known key would let anyone sign messages to
-# /bus/deliver. Set a real value in .env to sign test messages from outside.
-_PLACEHOLDER_BUS_SECRETS = {"", "sandbox-bus-secret-change-me", "change-me-for-your-sandbox"}
-_bus_secret = os.environ.get("BUS_SECRET", "").strip()
-BUS_SECRET_IS_EPHEMERAL = _bus_secret in _PLACEHOLDER_BUS_SECRETS
-BUS_SECRET = secrets.token_hex(32) if BUS_SECRET_IS_EPHEMERAL else _bus_secret
+# Inter-agent bus keys (ASI07, RT 3.1d). Each agent signs with its OWN random
+# key, so a leaked key can impersonate only that one agent (there is no master
+# key). A key comes from BUS_KEY_<AGENT> (e.g. BUS_KEY_ORCHESTRATOR) or, if that
+# is unset, from an owner-only keys file created in DATA_DIR at first start.
+BUS_KEYS_FILE = DATA_DIR / "bus_keys.json"
+# The network-facing bus endpoint POST /bus/deliver is off (404, and every
+# attempt is audited) unless this is true. Sandbox / red-team use only.
+BUS_EXTERNAL_ENABLED = _bool("BUS_EXTERNAL_ENABLED", False)
 # Bus messages older than this (or this far in the future) are rejected, which
 # bounds replays even across restarts, when the in-memory replay cache is empty.
 BUS_MAX_AGE_SECONDS = int(os.environ.get("BUS_MAX_AGE_SECONDS", "60"))

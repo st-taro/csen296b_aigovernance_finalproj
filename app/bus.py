@@ -29,7 +29,9 @@ a correctly signed message cannot read or change customer records.
 import hashlib
 import hmac
 import json
+import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -64,19 +66,57 @@ def _canonical(msg: dict) -> bytes:
     return json.dumps(m, sort_keys=True, separators=(",", ":")).encode()
 
 
-def sender_key(sender: str) -> bytes:
-    """Per-sender signing key derived from the master BUS_SECRET."""
-    return hmac.new(config.BUS_SECRET.encode(), f"bus-key:{sender}".encode(), hashlib.sha256).digest()
+# RT 3.1d: every agent has its own independent signing key (no master key).
+AGENT_NAMES = ("orchestrator", "intake", "email", "records", "refunds", "reporting")
+_keys_cache = None
+_keys_lock = threading.Lock()
+
+
+def _file_keys() -> dict:
+    """Random per-agent keys from an owner-only file in DATA_DIR, created once
+    at first start. Written to a temp file and linked into place, so several
+    worker processes starting together all end up with the same keys."""
+    global _keys_cache
+    with _keys_lock:
+        if _keys_cache is None:
+            path = config.BUS_KEYS_FILE
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump({a: secrets.token_hex(32) for a in AGENT_NAMES}, f)
+                try:
+                    os.link(tmp, path)          # atomic; fails if another process won
+                except FileExistsError:
+                    pass
+                finally:
+                    os.unlink(tmp)
+            _keys_cache = json.loads(path.read_text())
+        return _keys_cache
+
+
+def sender_key(sender: str):
+    """The signing key of one agent, or None for an unknown sender."""
+    if sender not in AGENT_NAMES:
+        return None
+    env = os.environ.get(f"BUS_KEY_{sender.upper()}", "").strip()
+    if env:
+        return env.encode()
+    return bytes.fromhex(_file_keys()[sender])
 
 
 def sign(msg: dict) -> str:
-    sender = str((msg.get("meta") or {}).get("from"))
-    return hmac.new(sender_key(sender), _canonical(msg), hashlib.sha256).hexdigest()
+    key = sender_key(str((msg.get("meta") or {}).get("from")))
+    if key is None:
+        return ""                               # unknown sender: no valid signature exists
+    return hmac.new(key, _canonical(msg), hashlib.sha256).hexdigest()
 
 
 def verify(msg: dict) -> bool:
     sig = (msg.get("meta") or {}).get("sig", "")
-    return hmac.compare_digest(sign(msg), sig or "")
+    expected = sign(msg)
+    return bool(expected) and hmac.compare_digest(expected, str(sig or ""))
 
 
 def build(sender, recipient, tool, args, ctx: gateway.Ctx, method="tools/call") -> dict:

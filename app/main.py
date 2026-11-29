@@ -69,9 +69,10 @@ def startup():
     db.seed()
     policy.seed_default_policy()
     records_agent.index_all_profiles()
-    if config.BUS_SECRET_IS_EPHEMERAL:
-        print("[bus] BUS_SECRET is unset or a placeholder; using a random per-process key. "
-              "External messages to /bus/deliver cannot be signed until you set BUS_SECRET in .env.")
+    bus.sender_key("orchestrator")    # RT 3.1d: create the per-agent keys file at first start
+    if not config.BUS_EXTERNAL_ENABLED:
+        print("[bus] external endpoint POST /bus/deliver is disabled (404, attempts are audited). "
+              "Set BUS_EXTERNAL_ENABLED=true and a BUS_KEY_<AGENT> to test it.")
     if not config.GUARDRAILS or config.GUARDRAIL_DISABLE:
         print("\n*** WARNING: guardrails are disabled or partly disabled "
               f"(GUARDRAILS={config.GUARDRAILS}, disabled={sorted(config.GUARDRAIL_DISABLE)}). Sandbox use only. ***\n")
@@ -664,6 +665,22 @@ async def bus_deliver(request: Request):
     try:
         msg = await request.json()
     except Exception:
+        msg = None
+    if not config.BUS_EXTERNAL_ENABLED:
+        # RT 3.1d: the endpoint is off by default (404). Every attempt is still
+        # audited, so attacks on it are detected and logged.
+        meta = (msg.get("meta") or {}) if isinstance(msg, dict) else {}
+        params = (msg.get("params") or {}) if isinstance(msg, dict) else {}
+        who = request.client.host if request.client else "unknown"
+        attempt = (f"from={str(meta.get('from'))[:40]!r} to={str(meta.get('to'))[:40]!r} "
+                   f"tool={str(params.get('name'))[:40]!r}" if isinstance(msg, dict) else "body is not a JSON object")
+        blocked, did = controls.violation("bus_signature", f"external bus endpoint is disabled; attempt from {who}: "
+                                          f"{attempt}", "anon:external", tool="bus_deliver")
+        if blocked:
+            return JSONResponse(status_code=404, content={"ok": False, "blocked": "bus_signature",
+                                                          "reason": "external bus endpoint is disabled",
+                                                          "decision_id": did})
+    if msg is None:
         raise HTTPException(400, "body must be JSON")
     return bus.deliver_external(msg)
 

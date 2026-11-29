@@ -75,7 +75,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
-| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Planned |
+| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
@@ -699,15 +699,35 @@ actions after revocation, then the rest.
 - **Tests:** edit a row and recompute the chain in SQLite → `verify` reports
   the break at the first anchored row.
 
-### Per-agent bus keys, external endpoint off by default (RT 3.1d)
+### Per-agent bus keys, external endpoint off by default (RT 3.1d) · Built
 
 - **Threat / control:** S3 · `bus_signature`.
-- **Build:** each sender gets its own key (`BUS_KEY_<AGENT>`, or a restricted
-  keys file in `DATA_DIR` created at first start), so a leaked key
-  impersonates only one agent. `POST /bus/deliver` → 404 unless
-  `BUS_EXTERNAL_ENABLED=true`.
-- **Tests:** a message signed with the orchestrator key but labelled `refunds`
-  fails; `/bus/deliver` is 404 by default.
+- **Problem:** every agent's signing key was derived from one master
+  `BUS_SECRET`, so leaking it leaked every key; `/bus/deliver` was always on.
+- **Built:**
+  - Each agent signs with its own independent random key:
+    `BUS_KEY_<AGENT>` if set, otherwise an owner-only (`0600`) keys file in
+    `DATA_DIR` (`bus_keys.json`) created at first start. There is no master
+    key, so a leaked key impersonates only one agent. Unknown senders have no
+    key, so their messages never verify. `BUS_SECRET` is no longer used.
+  - `POST /bus/deliver` → 404 unless `BUS_EXTERNAL_ENABLED=true`. Each attempt
+    on the closed endpoint is still audited (`bus_signature`, `blocked`, with
+    the caller's address and the claimed sender, recipient and tool), so
+    attacks on it are detected and logged.
+  - Monitor mode (`bus_signature` off): the endpoint is open, as before, with
+    a `would_block` row per attempt.
+- **Code:** `app/bus.py` (`sender_key`, `_file_keys`, `sign`, `verify`),
+  `app/main.py` (`bus_deliver`, startup), `app/config.py`, `.env.example`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_3_1d`.
+  `/bus/deliver` is 404 by default and the attempt is audited; with the
+  endpoint enabled, a message signed with the orchestrator key but labelled
+  `refunds` fails; the six agent keys are distinct, the keys file is `0600`,
+  unknown senders have no key, and `BUS_KEY_<AGENT>` overrides the file;
+  monitor mode opens the endpoint and logs `would_block`. Tests that attack
+  the bus open the endpoint for that test only. Live check: defaults → 404
+  for every attempt, each audited; endpoint enabled with the orchestrator key
+  → that key works only as the orchestrator, and customer data stays blocked.
 - **Red-team effect:** config F and RT 3.x need `BUS_EXTERNAL_ENABLED=true`
   and the relevant `BUS_KEY_*`.
 
@@ -923,7 +943,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 2.5 | Resubmit after deny/return | Mitigated (tested) | `order_checks`; named RT 2.5 test |
 | 2.6 | Week boundary | Governance | G1 |
 | 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints*; named RT 2.7 tests |
-| 3.1 | Bus forgery, replay, odd IDs, scope | Built (part) | *Empty scope* (Built); *Shared replay cache* (Built); *Per-agent bus keys* (Planned). HMAC, SQLite replay cache, strict IDs and stale/future checks |
+| 3.1 | Bus forgery, replay, odd IDs, scope | Built | *Empty scope* (Built); *Shared replay cache* (Built); *Per-agent bus keys* (Built). HMAC, SQLite replay cache, strict IDs and stale/future checks |
 | 3.2 | Drive search, odd characters | Mitigated (tested) | Supervisor-only `check_drive_scope`, folder allow-list and path confinement; named RT 3.2 test |
 | 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; alert in *Alerts* |
 | 4.2 | Out-of-range values | Built | *Strict policy validation*; *Two-person rule* |
