@@ -198,7 +198,7 @@ def check_drive_scope(args, ctx):
 
 
 @register("drive_search", agents={"records"}, checks=[check_drive_scope],
-          description="Search files in the mock cloud drive.", params={"folder": "str", "text": "str"})
+          description="Search files in the mock cloud drive.", params={"folder": "|".join(drive.FOLDERS), "text": "str"})
 def drive_search(args, ctx, decision_id):
     res = drive.search(args.get("folder", "cases"), args.get("text", ""), args.get("name", ""))
     return {"files": res, "summary": f"{len(res)} file(s)"}

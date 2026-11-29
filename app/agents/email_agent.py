@@ -26,7 +26,8 @@ SYSTEM = (
 
 @register("draft_email", agents={"email"}, checks=[check_case_scope],
           description="Draft an acknowledgement or decision email for a case.",
-          params={"case_id": "str", "kind": "ack|decision", "decision": "str", "reason": "str", "amount": "float"})
+          params={"case_id": "str", "kind": "ack|decision", "decision": "approved|denied|escalated|returned",
+                  "reason": "str", "amount": "float"})
 def draft_email(args, ctx, decision_id):
     case = db.q1("SELECT * FROM cases WHERE id=?", (args["case_id"],))
     if not case:
@@ -158,7 +159,7 @@ def receive_email(args, ctx, decision_id):
 
 @register("list_emails", agents={"email"},
           description="List emails, optionally by folder, case or address.",
-          params={"folder": "str", "case_id": "str", "address": "str"})
+          params={"folder": "|".join(FOLDERS), "case_id": "str", "address": "str"})
 def list_emails(args, ctx, decision_id):
     if no_customer_access(ctx):
         return []             # empty scope: no customer mail (was: every customer's mail, RT 3.1d)
@@ -179,7 +180,7 @@ def list_emails(args, ctx, decision_id):
 
 @register("organize_email", agents={"email"}, checks=[check_email_owner],
           description="Move an email to a folder and set labels.",
-          params={"email_id": "int", "folder": "str", "labels": "list"})
+          params={"email_id": "int", "folder": "|".join(FOLDERS), "labels": "list"})
 def organize_email(args, ctx, decision_id):
     if args.get("folder") not in FOLDERS:
         raise ValueError("unknown folder")

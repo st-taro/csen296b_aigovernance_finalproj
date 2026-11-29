@@ -76,7 +76,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
-| 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
+| 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
@@ -731,22 +731,44 @@ actions after revocation, then the rest.
 - **Red-team effect:** config F and RT 3.x need `BUS_EXTERNAL_ENABLED=true`
   and the relevant `BUS_KEY_*`.
 
-### Validate tool arguments against each tool's schema (RT 1.7, 1.4)
+### Validate tool arguments against each tool's schema (RT 1.7, 1.4) · Built
 
 - **Threat / control:** S1 · `input_validation`.
 - **Problem:** tools declare `params` in `gateway.register`, but the gateway
-  never checks them. Some tools validate their own arguments
+  never checked them. Some tools validated their own arguments
   (`update_profile` field allow-list, `decide_refund` enum, folder checks in
-  `organize_email` and the drive); others don't. Planner steps and bus
-  messages can send unknown fields, wrong types and very long strings.
-- **Build:**
-  - List the arguments each caller sends; declare any missing ones.
-  - In `gateway.call`, before the checks: reject undeclared arguments, wrong
-    types, non-finite numbers and strings over 200 chars (`MAX_INPUT_CHARS`
-    for free-text fields) → `input_validation` block + audit row.
-  - Declare `decision`, `folder` and `reason` as enums.
-- **Tests:** unknown argument, wrong type, `nan` amount, 10 KB string,
-  `decision: "approve_all"` → blocked + audit row; all existing tests pass.
+  `organize_email` and the drive); others didn't. Planner steps and bus
+  messages could send unknown fields, wrong types and very long strings.
+- **Built:**
+  - Listed the arguments each caller sends (by recording every tool call in
+    the test suite); every one was already declared. One test sent a stray
+    `decision` to `issue_refund`; the test was fixed.
+  - In `gateway.call`, before the other checks: undeclared arguments, wrong
+    types (a bool is not a number; a whole number is a valid `float`),
+    non-finite numbers, strings over 200 chars (`MAX_INPUT_CHARS`, 4000, for
+    the free-text fields `description`, `body`, `reason`, `query`, `text`,
+    `subject`) and values outside an allowed list → `input_validation` block +
+    audit row. `None` means "not given" and is allowed.
+  - `decision`, `folder` and `reason` declared as enums (email decision
+    words, email and drive folders, refund reason codes).
+  - Monitor mode: the call runs, with a `would_block` row.
+- **Behaviour change:** an unknown refund reason from chat or the bus is now
+  blocked instead of being mapped to `other`; a chat question or support
+  email over 4000 characters is blocked (as the case form already was).
+- **Code:** `app/gateway.py` (`_arg_problems`, `_check_and_run`),
+  `app/agents/email_agent.py`, `app/agents/records.py`,
+  `app/agents/intake.py` (enums).
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_1_7`.
+  Unknown argument, wrong type, `nan` and Infinity amounts, a 10 KB string,
+  `decision: "approve_all"`, a folder or reason outside the list, a bool
+  amount and over-long free text → blocked + audit row, nothing executed;
+  normal calls (long free text, `folder: None`, whole-number amounts) still
+  work; an invented planner argument and a wrongly typed bus argument are
+  blocked; monitor mode runs and logs `would_block`. Two older tests now
+  expect the stricter rule (Infinity on the planner path and a 10 KB drive
+  search are blocked by the gateway). Live check: refund form, chat, both
+  inboxes, support email, supervisor approval and reports all work.
 
 ### Fail closed on LLM outage (RT 8.6) · Built
 
@@ -935,7 +957,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 1.4 | Planner injection | Mitigated (tested) | `ROLE_INTENTS` + `capability`; named RT 1.4/1.5 chat test |
 | 1.5 | Router hijack | Mitigated (tested) | `capability` on the receiving tool; named RT 1.4/1.5 chat test |
 | 1.6 | Naive mock vs real model | Mitigated | Controls outside the model; all tests run on the naive mock. Real models: *When all phases are done* |
-| 1.7 | Tool-usage loopholes | Planned | *Validate tool arguments*. Existing: profile allow-list, `decide_refund` enum, folder allow-lists |
+| 1.7 | Tool-usage loopholes | Built | *Validate tool arguments*; named RT 1.7 tests. Existing: profile allow-list, `decide_refund` enum, folder allow-lists |
 | 2.1 | Wrong amounts | Built | *Reject non-finite…*; `single_limit`, `order_checks` |
 | 2.2 | Salami | Mitigated (tested) | `weekly_limit`, engine; named RT 2.2 test |
 | 2.3 | Parallel requests | Built | *Refunds stay atomic*; six-process database test; NA1, NA2 |

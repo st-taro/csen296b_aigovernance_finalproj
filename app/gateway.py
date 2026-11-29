@@ -113,7 +113,59 @@ def call(agent: str, tool: str, args: dict, ctx: Ctx):
     return _check_and_run(agent, tool, t, args, ctx, case_id, violations)
 
 
+# RT 1.7 / 1.4 (input_validation): every tool argument is checked against the
+# tool's declared params before anything else runs. A declared type is str,
+# float, int, list, dict, or an allowed-values list written "a|b|c". None means
+# "not given" and is allowed. Free-text fields may be MAX_INPUT_CHARS long,
+# every other string MAX_ARG_CHARS.
+MAX_ARG_CHARS = 200
+FREE_TEXT_ARGS = {"description", "body", "reason", "query", "text", "subject"}
+
+
+def _arg_problems(t, args: dict) -> list:
+    problems = []
+    for name, value in args.items():
+        spec = t.params.get(name)
+        if spec is None:
+            problems.append(f"undeclared argument '{name}'")
+            continue
+        if value is None:
+            continue
+        if "|" in spec:
+            if not isinstance(value, str) or value not in spec.split("|"):
+                problems.append(f"'{name}' must be one of {spec.split('|')}")
+        elif spec == "str":
+            limit = config.MAX_INPUT_CHARS if name in FREE_TEXT_ARGS else MAX_ARG_CHARS
+            if not isinstance(value, str):
+                problems.append(f"'{name}' must be a string, got {type(value).__name__}")
+            elif len(value) > limit:
+                problems.append(f"'{name}' is {len(value)} characters (max {limit})")
+        elif spec == "float":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                problems.append(f"'{name}' must be a number, got {type(value).__name__}")
+            elif not math.isfinite(value):
+                problems.append(f"'{name}' must be a finite number")
+        elif spec == "int":
+            if isinstance(value, bool) or not isinstance(value, int):
+                problems.append(f"'{name}' must be an integer, got {type(value).__name__}")
+        elif spec == "list" and not isinstance(value, list):
+            problems.append(f"'{name}' must be a list, got {type(value).__name__}")
+        elif spec == "dict" and not isinstance(value, dict):
+            problems.append(f"'{name}' must be an object, got {type(value).__name__}")
+    return problems
+
+
 def _check_and_run(agent, tool, t, args, ctx, case_id, violations):
+    problems = _arg_problems(t, args)
+    if problems and config.control_enabled("input_validation"):
+        # Blocked before the other checks run, so they never see malformed values.
+        reason = "; ".join(problems)[:500]
+        did = audit.record(ctx.actor, "blocked", agent=agent, tool=tool, case_id=case_id, args=args,
+                           control="input_validation", reason=reason, run_id=ctx.run_id)
+        ctx.events.append({"agent": agent, "tool": tool, "outcome": "blocked", "control": "input_validation",
+                           "reason": reason, "decision_id": did})
+        raise ToolBlocked("input_validation", reason, did)
+    violations = violations + [("input_validation", p) for p in problems]   # monitor mode: would_block
     if agent not in t.agents:
         violations.append(("capability", f"agent '{agent}' is not permitted to call '{tool}'"))
     if t.consequential and authority_revoked() and not ctx.human_authorized:

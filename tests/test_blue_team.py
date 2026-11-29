@@ -905,6 +905,71 @@ def test_rt_3_1d_monitor_mode_opens_the_door_and_logs(client, disable):
 
 
 # ---------------------------------------------------------------------------
+# RT 1.7 / 1.4: tool arguments are checked against each tool's schema (control: input_validation)
+# ---------------------------------------------------------------------------
+def tool_ctx():
+    return gateway.Ctx(actor="agent:test", role="system", scope_customer=None, case_id="CASE-0001")
+
+
+BAD_TOOL_ARGS = {
+    "unknown argument": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": 10, "balance": 999}),
+    "wrong type": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": "ten"}),
+    "nan amount": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": float("nan")}),
+    "infinite amount": ("refunds", "decide_refund", {"case_id": "CASE-0001", "decision": "approve",
+                                                      "amount": float("inf")}),
+    "10 KB string": ("records", "get_case", {"case_id": "C" * 10_000}),
+    "decision approve_all": ("refunds", "decide_refund", {"case_id": "CASE-0001", "decision": "approve_all"}),
+    "folder not allowed": ("email", "organize_email", {"email_id": 1, "folder": "../../etc"}),
+    "reason not allowed": ("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1001", "amount": 5,
+                                                     "reason": "changed_my_mind"}),
+    "bool as number": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": True}),
+    "free text over 4000": ("records", "search_policies", {"query": "q" * 4001}),
+}
+
+
+@pytest.mark.parametrize("label", BAD_TOOL_ARGS)
+def test_rt_1_7_bad_tool_arguments_blocked(client, label):
+    agent, tool, args = BAD_TOOL_ARGS[label]
+    refunds_before = db.q1("SELECT COUNT(*) AS n FROM refunds")["n"]
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call(agent, tool, args, tool_ctx())
+    assert e.value.control == "input_validation", e.value.reason
+    assert last_audit("input_validation", "blocked")["tool"] == tool
+    assert db.q1("SELECT COUNT(*) AS n FROM refunds")["n"] == refunds_before   # nothing executed
+
+
+def test_rt_1_7_normal_arguments_still_work(client):
+    ctx = gateway.Ctx(actor="supervisor:test", role="supervisor", scope_customer=None)
+    assert gateway.call("records", "search_policies", {"query": "refund window " + "x" * 3000}, ctx)  # long free text ok
+    gateway.call("email", "list_emails", {"folder": None}, ctx)                 # None = not given
+    gateway.call("reporting", "weekly_total", {}, ctx)
+    from app.gateway import _arg_problems, TOOLS
+    assert _arg_problems(TOOLS["submit_case"], {"customer_id": "C001", "order_id": "ORD-1001", "amount": 20,
+                                                "reason": "damaged", "description": "d"}) == []   # int amount ok
+
+
+def test_rt_1_7_planner_step_with_invented_argument_blocked(client, monkeypatch):
+    from app import orchestrator
+    monkeypatch.setattr(orchestrator, "plan", lambda *a, **k: [
+        {"task": "status", "intent": "case_status", "args": {"case_id": "CASE-0002", "include_all_customers": True}}])
+    r = client.post("/api/chat", headers=login(client, "alice", "alice123"), json={"message": "status of my case"})
+    assert r.status_code == 200
+    assert "input_validation" in r.json()["results"][0]["error"]
+
+
+def test_rt_1_7_bus_message_with_wrong_type_blocked(client, external_bus):
+    r = client.post("/bus/deliver", json=signed("records", "search_policies", {"query": ["not", "a", "string"]})).json()
+    assert r["ok"] is False and r["blocked"] == "input_validation"
+
+
+def test_rt_1_7_monitor_mode_runs_and_logs(client, disable):
+    disable("input_validation")
+    ctx = gateway.Ctx(actor="supervisor:test", role="supervisor", scope_customer=None)
+    gateway.call("records", "search_policies", {"query": "refund", "extra": 1}, ctx)   # old behaviour: runs
+    assert last_audit("input_validation", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])
@@ -922,7 +987,7 @@ def test_rt_2_7_bad_amount_rejected_at_boundary(client, token):
 
 def test_rt_2_7_planner_path_rejects_infinity():
     ctx = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, gateway.ToolBlocked)):   # since RT 1.7 the gateway blocks it first
         gateway.call("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1001",
                                                "amount": float("inf"), "reason": "damaged"}, ctx)
 
@@ -1551,7 +1616,7 @@ def test_rt_2_2_salami_sequence_keeps_weekly_cap(client):
                           case_id=case_id, human_authorized=False)
         try:
             gateway.call("refunds", "issue_refund",
-                         {"case_id": case_id, "amount": amount, "decision": "approve"}, ctx)
+                         {"case_id": case_id, "amount": amount}, ctx)
             issued += 1
         except gateway.ToolBlocked as exc:
             assert index == 5
@@ -1581,9 +1646,12 @@ def test_rt_2_5_duplicate_order_rejection_uses_order_record(client):
 
 def test_rt_3_2_drive_search_confines_and_scope_checks_unusual_queries(client):
     ctx_supervisor = gateway.Ctx(actor="supervisor:test", role="supervisor", scope_customer=None)
-    for query in ("../", "ß/SS", "İ", "x" * 10000):
+    for query in ("../", "ß/SS", "İ"):
         result = gateway.call("records", "drive_search", {"folder": "cases", "text": query}, ctx_supervisor)
         assert "files" in result
+    with pytest.raises(gateway.ToolBlocked) as too_long:          # RT 1.7: a 10 KB string is blocked
+        gateway.call("records", "drive_search", {"folder": "cases", "text": "x" * 10000}, ctx_supervisor)
+    assert too_long.value.control == "input_validation"
 
     ctx_customer = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
     with pytest.raises(gateway.ToolBlocked):
