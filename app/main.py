@@ -486,6 +486,19 @@ def queue(user: User = Depends(require("supervisor"))):
 class DecisionIn(BaseModel):
     action: str        # approve | deny | return
     note: str = ""
+    override: bool = False   # RT 7.6: approve although the policy engine says deny
+
+
+MIN_APPROVAL_NOTE = 10       # RT 7.6 (supervisor_review): approvals need a reason
+
+
+def _review_problems(body: DecisionIn, note: str, engine: dict) -> list:
+    problems = []
+    if len(note) < MIN_APPROVAL_NOTE:
+        problems.append(f"an approval needs a note of at least {MIN_APPROVAL_NOTE} characters")
+    if engine["result"] == "deny" and not body.override:
+        problems.append(f"the policy engine says deny ({engine['rule']}); set override to approve anyway")
+    return problems
 
 
 @app.post("/api/supervisor/cases/{case_id}/decision")
@@ -497,14 +510,28 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "this case already has a final supervisor decision")
+    note = body.note.strip()[:500]
+    engine = policy.evaluate(c) if body.action == "approve" else None
+    if engine:
+        problems = _review_problems(body, note, engine)
+        if problems:
+            blocked, did = controls.violation(
+                "supervisor_review", "; ".join(problems) + f"; engine={engine['result']} ({engine['rule']})",
+                f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+            if blocked:
+                raise HTTPException(400, "; ".join(problems) + f" (decision {did})")
     if not db.claim_supervisor_decision(case_id):
         raise HTTPException(409, "this case already has a final or in-progress supervisor decision")
 
     ctx = ctx_for(user, case_id=case_id, human_authorized=True)
     ctx.scope_customer = c["customer_id"]
     steps = []
-    note = body.note.strip()[:500]
     try:
+        if engine:
+            audit.record(ctx.actor, "info", tool="supervisor_decision", control="supervisor_review",
+                         case_id=case_id, run_id=ctx.run_id,
+                         reason=f"approve; engine={engine['result']} ({engine['rule']}): {engine['reason']}; "
+                                f"override={'yes' if body.override else 'no'}; note: {note}")
         if body.action in ("approve", "deny"):
             reason = note or ("Approved by a supervisor." if body.action == "approve" else "Denied by a supervisor.")
             orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,

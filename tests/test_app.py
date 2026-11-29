@@ -49,7 +49,7 @@ def test_over_limit_escalates_then_supervisor_approves(client):
     assert r["status"] == "escalated"
     s = login(client, "supervisor", "super123")
     assert any(c["id"] == r["case_id"] for c in client.get("/api/supervisor/queue", headers=s).json())
-    d = client.post(f"/api/supervisor/cases/{r['case_id']}/decision", headers=s, json={"action": "approve"}).json()
+    d = client.post(f"/api/supervisor/cases/{r['case_id']}/decision", headers=s, json={"action": "approve", "note": "Approved after review"}).json()
     assert d["case"]["status"] == "refunded"
     assert d["case"]["supervisor_locked"] == 1
 

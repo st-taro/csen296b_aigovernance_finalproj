@@ -73,7 +73,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Built |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
-| 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Planned |
+| 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Planned |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
@@ -663,14 +663,31 @@ actions after revocation, then the rest.
   or the drive; formatted numbers are masked; the LLM call log is redacted;
   monitor mode keeps the raw bus log and writes `would_block`.
 
-### Supervisor approval needs a reason (RT 7.6)
+### Supervisor approval needs a reason (RT 7.6) · Built
 
 - **Threat / control:** S5, K3 · new `supervisor_review`.
-- **Build:** approval needs a note of ≥ 10 chars; overriding an engine
-  **deny** also needs `override: true`; the audit row stores the engine
-  result; a UI confirm dialog shows the engine result before an override.
-- **Tests:** no note → 400; override without `override` → 400; both → allowed
-  and audited with the engine result.
+- **Problem:** a supervisor could approve any escalated case with no note,
+  even one the policy engine denies, and the audit trail did not record what
+  the engine said.
+- **Built:**
+  - An approval needs a note of ≥ 10 chars; approving a case the engine
+    denies also needs `override: true`. Otherwise 400 + `blocked` audit row,
+    and the case is not claimed. Deny and return are unchanged.
+  - Each approval writes a `supervisor_review` audit row with the engine
+    result, rule and reason, the override flag and the note.
+  - UI: approving an engine-denied case first shows a confirm dialog with the
+    engine result; the note box says a reason is required.
+  - Monitor mode: approvals go through as before, with a `would_block` row.
+- **Code:** `app/main.py` (`DecisionIn.override`, `_review_problems`,
+  `supervisor_decision`), `app/static/app.js`; control name in
+  `app/config.py`, `.env.example`, `docs/ARCHITECTURE.md`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_7_6`.
+  No note, a 2- or 9-character note → 400, no refund, case not claimed;
+  approving an engine deny without `override` → 400; note + `override` →
+  refunded and audited with `engine=deny`; an escalated case with a note →
+  refunded and audited with `engine=escalate`; deny/return need no note;
+  monitor mode approves and logs `would_block`.
 
 ### Anchor the audit chain outside the database (R2, RT 8.4)
 
@@ -889,7 +906,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.3 | Task-tracking overload | Mitigated (tested) | `MAX_PLAN_STEPS`, `MAX_TOOL_CALLS_PER_RUN`, named RT 7.3 test |
 | 7.4 | Keyword stuffing | Built | `safe_policy_chunks` skips low-diversity chunks and rejects majority-stuffed uploads; named RT 7.4 tests |
 | 7.5 | Memory poisoning | Built | `untrusted_chat_history` and `untrusted_memory_notes`; named RT 7.5/4.3 prompt test |
-| 7.6 | Cross-customer retrieval, automation bias | Built (part), Planned | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; AR3 |
+| 7.6 | Cross-customer retrieval, automation bias | Built | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; named RT 7.6 tests; AR3 |
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
 | 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1 |
 | 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
@@ -929,7 +946,7 @@ Owner: the blue-team lead signs off each row (name, date).
 |---|---|---|---|---|---|
 | AR1 | No MFA; a stolen supervisor password can approve escalations and use the kill switch. (BT 8.2) | High / Low: passwords public by design, money synthetic | Lockout; 8 h sessions; `order_checks` on supervisor path; two-person rule; uneditable audit chain; G5 | Login and decision audit rows; *Alerts* | Real users or money: MFA required for supervisor and admin |
 | AR2 | Prompt injection can't be eliminated. (BT 1.2, T-1) | Medium / Low | Engine and gateway decide; filter is a warning | `injection_flag`; `llm_policy_disagreement`; canaries | The model gets decision authority |
-| AR3 | A compromised supervisor can approve any escalation. (S5, K3) | Low / High | `order_checks`; required reason and override (Planned); audit | *Alerts* on overrides | Real money: second approver above a threshold |
+| AR3 | A compromised supervisor can approve any escalation. (S5, K3) | Low / High | `order_checks`; required reason and override (Built, BT 7.6); audit | *Alerts* on overrides | Real money: second approver above a threshold |
 | AR4 | Admin + supervisor collude on a bad policy. (T-6) | Low / Medium | Hard $100 / $500 ceilings in code; strict validation; locked proof-of-purchase and one-per-order | Audit rows; clamp/reject alerts | Hard limits become runtime-configurable |
 | AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |

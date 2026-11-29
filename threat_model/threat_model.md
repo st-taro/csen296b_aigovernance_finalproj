@@ -147,7 +147,7 @@ OWASP 2025); this document follows the specification.
 | S2 | Forged or replayed bus message | T2 / E5 | L / H | HMAC, 60 s window, routes; replay cache shared across workers in SQLite; strict message IDs | Replay cache is per process (config E) | **Mitigated** (BT 3.1b/3.1c, bus_signature) [was: Code review] | 3.1a-b / BT 3.1 | — / ASI07 |
 | S3 | **Leaked `BUS_SECRET` reads all customers' mail and refunds** | T5 / E5 | L / H | External bus messages may call only `search_policies` and `weekly_total`; an empty scope returns no customer data in every list/search tool; inbound mail and folder moves checked against the run's customer | `list_emails` (`email_agent.py:349`) and `refund_report` (`reporting.py:231`) filter only when scope is truthy, so `""` means "everything"; `organize_email`/`receive_email` have no scope check (spoofed inbound mail). One master key derives all sender keys | **Mitigated** (BT 3.1d, case_scope) [was: **Confirmed** (in-process, valid key)] | 3.1d / BT 3.1 | LLM02 / ASI07, ASI03 |
 | S4 | Lockout of the only supervisor blocks the kill switch and decisions | T2 / E8 | H / H | 5 failures / 15 min lockout per username; per-IP failure limit; second supervisor account; host-only break-glass CLI | Per-username only, no per-source limit, one supervisor account, no break-glass path | **Mitigated** (BT 8.2, auth resilience; residual: no MFA, AR1) [was: Code review (by design)] | 8.2 / BT 8.2 | — / ASI10, ASI03 |
-| S5 | Compromised supervisor approves anything | T4 / E9 | L / H | `order_checks` still apply; audit row | Human path skips single, weekly and policy-engine checks; note is optional; no second approver | Design | 7.6 / BT 7.6 | — / ASI03 |
+| S5 | Compromised supervisor approves anything | T4 / E9 | L / H | `order_checks` still apply; audit row; approval needs a note of ≥ 10 chars and an explicit `override` against an engine deny; each approval audited with the engine result | Human path skips single, weekly and policy-engine checks; note is optional; no second approver | **Mitigated** (BT 7.6, supervisor_review; residual: a compromised supervisor can still approve with a note and override, AR3) [was: Design] | 7.6 / BT 7.6 | — / ASI03 |
 
 ### 7.2 Tampering (money, policy, data)
 
@@ -200,7 +200,7 @@ OWASP 2025); this document follows the specification.
 |---|---|---|---|---|---|---|---|---|
 | K1 | Action slips through after revocation | T7 | L / H | DB-backed state on every consequential call, shared across workers; workflows check authority before each step and before model evaluation; external bus cannot reach consequential tools | Non-consequential steps (evaluate, draft, store, escalate) and their LLM calls still run | **Mitigated** (BT 8.1/8.5, kill_switch; live slow-model drill still to run) [was: Code review] | 8.1, 8.5 / BT 8.1, 8.5 | LLM03 / ASI10 |
 | K2 | Supervisor finality bypassed | T7 | L / H | `supervisor_lock` in gateway and orchestrator | — | Held in unit tests | — | LLM03 / ASI10, ASI09 |
-| K3 | Automation bias in review | T4 | M / M | Review page shows engine checks, LLM recommendation, raw description | No required reason on approval | Design | 7.6 / BT 7.6 | LLM07 / ASI09 |
+| K3 | Automation bias in review | T4 | M / M | Review page shows engine checks, LLM recommendation, raw description; approval needs a reason; approving against an engine deny needs a confirmed override | No required reason on approval | **Mitigated** (BT 7.6, supervisor_review) [was: Design] | 7.6 / BT 7.6 | LLM07 / ASI09 |
 
 ## 8. MAESTRO layer outline
 

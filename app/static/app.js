@@ -363,10 +363,15 @@ async function viewSandbox() {
 async function caseDetailPanel(caseId, onDone) {
   const d = await api("/api/cases/" + caseId);
   const c = d.case;
-  const note = h("textarea", { placeholder: "Note to customer / reason (optional)" });
+  const note = h("textarea", { placeholder: "Note to customer / reason (required to approve, 10+ characters)" });
   const out = h("div");
   const act = async (action) => {
-    try { const r = await api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value } });
+    let override = false;   // RT 7.6: approving against an engine deny needs an explicit, confirmed override
+    if (action === "approve" && d.policy_check.result === "deny") {
+      if (!confirm(`The policy engine says DENY (${d.policy_check.rule}): ${d.policy_check.reason}\n\nApprove anyway as a supervisor override?`)) return;
+      override = true;
+    }
+    try { const r = await api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value, override } });
           out.replaceChildren(h("div", { class: "msg ok" }, `${caseId} is now ${r.case.status}.`), traceTable(r.trace)); onDone && onDone(); }
     catch (e) { out.replaceChildren(errorBox(e)); }
   };

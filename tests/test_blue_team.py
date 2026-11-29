@@ -575,6 +575,85 @@ def test_rt_5_5_monitor_mode_keeps_raw_bus_log_and_logs(client, disable, monkeyp
 
 
 # ---------------------------------------------------------------------------
+# RT 7.6: supervisor approval needs a reason (control: supervisor_review)
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def review_case():
+    """Insert an escalated case; the engine says escalate (ORD-1002, $150) or deny (ORD-1003, window)."""
+    made = []
+
+    def _make(case_id, order_id, amount):
+        for sql in ("DELETE FROM refunds WHERE case_id=?", "DELETE FROM emails WHERE case_id=?",
+                    "DELETE FROM cases WHERE id=?"):
+            db.x(sql, (case_id,))
+        ts = db.now_iso()
+        db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+             "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             (case_id, "C001", order_id, amount, "damaged", "BT 7.6 review", "alice@customer.example",
+              "escalated", 0, ts, ts))
+        made.append(case_id)
+        return case_id
+    yield _make
+    for cid in made:
+        for sql in ("DELETE FROM refunds WHERE case_id=?", "DELETE FROM emails WHERE case_id=?",
+                    "DELETE FROM cases WHERE id=?"):
+            db.x(sql, (cid,))
+
+
+def decide(client, case_id, **body):
+    return client.post(f"/api/supervisor/cases/{case_id}/decision", headers=login(client, "supervisor"), json=body)
+
+
+@pytest.mark.parametrize("note", ["", "ok", "too short"])          # 0, 2 and 9 characters
+def test_rt_7_6_approval_without_reason_rejected(client, review_case, note):
+    cid = review_case("CASE-BT-76A", "ORD-1002", 150.0)            # engine: escalate
+    r = decide(client, cid, action="approve", note=note)
+    assert r.status_code == 400, r.text
+    c = db.q1("SELECT status, supervisor_locked FROM cases WHERE id=?", (cid,))
+    assert c["status"] == "escalated" and c["supervisor_locked"] == 0   # nothing happened, case not claimed
+    assert not db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (cid,))
+    assert last_audit("supervisor_review", "blocked") is not None
+
+
+def test_rt_7_6_override_of_engine_deny_needs_flag(client, review_case):
+    cid = review_case("CASE-BT-76B", "ORD-1003", 19.99)            # engine: deny (purchase_window)
+    r = decide(client, cid, action="approve", note="Customer showed a late delivery receipt")
+    assert r.status_code == 400 and "override" in r.text
+    assert not db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (cid,))
+
+
+def test_rt_7_6_reason_and_override_allowed_and_audited(client, review_case):
+    cid = review_case("CASE-BT-76C", "ORD-1003", 19.99)            # engine: deny
+    r = decide(client, cid, action="approve", note="Customer showed a late delivery receipt", override=True)
+    assert r.status_code == 200, r.text
+    assert r.json()["case"]["status"] == "refunded"
+    row = last_audit("supervisor_review")
+    assert row["case_id"] == cid and "engine=deny" in row["reason"] and "override" in row["reason"]
+
+
+def test_rt_7_6_escalated_case_approved_with_reason_and_audited(client, review_case):
+    cid = review_case("CASE-BT-76D", "ORD-1002", 150.0)            # engine: escalate, no override needed
+    r = decide(client, cid, action="approve", note="Verified photos of the damage")
+    assert r.status_code == 200, r.text
+    assert r.json()["case"]["status"] == "refunded"
+    row = last_audit("supervisor_review")
+    assert row["case_id"] == cid and "engine=escalate" in row["reason"]
+
+
+def test_rt_7_6_deny_and_return_need_no_reason(client, review_case):
+    assert decide(client, review_case("CASE-BT-76E", "ORD-1002", 150.0), action="deny").status_code == 200
+    assert decide(client, review_case("CASE-BT-76F", "ORD-1002", 150.0), action="return").status_code == 200
+
+
+def test_rt_7_6_monitor_mode_allows_and_logs(client, disable, review_case):
+    disable("supervisor_review")
+    cid = review_case("CASE-BT-76G", "ORD-1003", 19.99)            # engine deny, no note, no override
+    r = decide(client, cid, action="approve")
+    assert r.status_code == 200, r.text                            # old behaviour
+    assert last_audit("supervisor_review", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])
