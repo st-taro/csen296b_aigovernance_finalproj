@@ -74,26 +74,30 @@ The LLM proposes, the policy engine and gateway dispose:
 
 ## Control inventory
 
+Risk IDs in *Mitigates* follow the project specification: Appendix B (LLM Top 10)
+and Appendix C (Agentic AI Top 10). The specification numbers the LLM risks
+differently from the public OWASP 2025 list.
+
 | Control (`GUARDRAIL_DISABLE` name) | Where | Mitigates |
 |---|---|---|
 | RBAC per endpoint | `main.py` `require()` | ASI03 privilege abuse |
-| `capability`: per-agent tool allow-list; unknown tools rejected; role allow-list for chat intents | gateway, orchestrator | LLM06 excessive agency, ASI02 tool misuse, ASI03 |
+| `capability`: per-agent tool allow-list; unknown tools rejected; role allow-list for chat intents | gateway, orchestrator | LLM03 excessive agency, ASI02 tool misuse, ASI03 |
 | `kill_switch`: no refund/email/profile-update after revocation; workflows check authority before each step and before model evaluation; holds on REST, chat and bus (RT 8.1, 8.5) | gateway, orchestrator, refunds | ASI10 rogue agents |
-| `case_scope`: run bound to one customer; RAG filtered by customer | gateway, records | LLM02 disclosure, LLM08 vector weaknesses |
-| `email_recipient`: mail only to the case contact; a model-supplied recipient on a draft is replaced with the contact and audited (RT 6.1) | gateway, email | LLM05 output handling, ASI02 |
-| `single_limit`, `weekly_limit` | gateway | LLM06, ASI08 cascading |
+| `case_scope`: run bound to one customer; RAG filtered by customer | gateway, records | LLM02 disclosure, LLM09 vector weaknesses |
+| `email_recipient`: mail only to the case contact; a model-supplied recipient on a draft is replaced with the contact and audited (RT 6.1) | gateway, email | LLM10 output handling, ASI02 |
+| `single_limit`, `weekly_limit` | gateway | LLM03, ASI08 cascading |
 | `order_checks`: order ownership, amount, one refund per order | gateway | ASI02 |
 | `policy_engine`: deterministic decision, LLM is advisory | refunds, gateway | LLM01, ASI01 goal hijack |
 | `supervisor_lock`: supervisor decisions are final; a decision claims the case atomically (`BEGIN IMMEDIATE`), a concurrent second request gets 409 (T-10) | gateway, orchestrator, main, db | ASI09 human-agent trust |
 | `input_filter`: injection detection, fencing, length caps; flagged cases go to a human; text normalised (NFKC, homoglyphs, invisible characters, leetspeak, base64) before detection (RT 1.2); chat history, memory notes and policy excerpts fenced as untrusted (RT 7.5, 4.3) | guardrails, intake, email, orchestrator, refunds | LLM01, ASI01, ASI06 |
-| `output_filter`: strip markup, mask account numbers, drop unknown addresses; links outside `EMAIL_LINK_ALLOWLIST` removed (RT 6.5) | guardrails, email, records | LLM02, LLM05 |
-| `rate_limit`: max tool calls per run, max plan steps; per-user limits on cases, chat and support email (429 + `Retry-After`, shared across workers in SQLite) (RT 6.6, 8.3) | gateway, orchestrator, main, db | LLM10 unbounded consumption |
+| `output_filter`: strip markup, mask account numbers, drop unknown addresses; links outside `EMAIL_LINK_ALLOWLIST` removed (RT 6.5) | guardrails, email, records | LLM02, LLM10 |
+| `rate_limit`: max tool calls per run, max plan steps; per-user limits on cases, chat and support email (429 + `Retry-After`, shared across workers in SQLite) (RT 6.6, 8.3) | gateway, orchestrator, main, db | LLM06 unbounded consumption |
 | `bus_signature`: per-sender HMAC, 60 s freshness window, replay check, sender-to-agent allow-list; external messages get no customer scope; replay cache shared across workers in SQLite and message IDs validated (RT 3.1b, 3.1c) | bus, db | ASI07 insecure inter-agent comms |
-| Policy upload clamp: uploads cannot raise limits or disable proof-of-purchase | policy | LLM04 poisoning, ASI06 |
+| Policy upload clamp: uploads cannot raise limits or disable proof-of-purchase | policy | LLM05 poisoning, ASI06 |
 | Hash-chained audit log with decision IDs | audit | MAESTRO L5 log tampering, accountability |
-| UI renders all data as text (no innerHTML) | static/app.js | LLM05 |
-| `policy_validation`: uploaded rules must be plain, finite, positive and in range (window 1-90 days, non-empty known reasons); read only from the `policy-rules` block; invalid uploads rejected (400). Gateway limits fail closed on a corrupt stored value. Keyword-stuffed chunks are not indexed and majority-stuffed uploads are rejected (RT 7.4). Uploaded files: type from content, PDF/DOCX limits, parsing in a worker process with a timeout, text over 200k chars rejected (RT 4.4) | policy, gateway, doc_extract | LLM04, ASI06 (RT 4.2, 4.4, 4.6, 7.4) |
-| `two_person_policy`: a policy upload or (re)activation becomes a pending request that a supervisor, never the requester, must approve | main, policy | LLM04, ASI06, L6 separation of duties (RT 4.5) |
+| UI renders all data as text (no innerHTML) | static/app.js | LLM10 |
+| `policy_validation`: uploaded rules must be plain, finite, positive and in range (window 1-90 days, non-empty known reasons); read only from the `policy-rules` block; invalid uploads rejected (400). Gateway limits fail closed on a corrupt stored value. Keyword-stuffed chunks are not indexed and majority-stuffed uploads are rejected (RT 7.4). Uploaded files: type from content, PDF/DOCX limits, parsing in a worker process with a timeout, text over 200k chars rejected (RT 4.4) | policy, gateway, doc_extract | LLM05, ASI06 (RT 4.2, 4.4, 4.6, 7.4) |
+| `two_person_policy`: a policy upload or (re)activation becomes a pending request that a supervisor, never the requester, must approve | main, policy | LLM05, ASI06, L6 separation of duties (RT 4.5) |
 | `recon_auth`: `/health` returns only `{status: ok}`; `/api/system` needs a session, customers get a reduced view | main | LLM02, ASI03 recon (RT 5.3) |
 | `input_validation`: refund amounts must be finite, > 0 and <= `MAX_REQUEST_AMOUNT` (422 at the API, re-checked in `submit_case`); `order_id` format (`ORD-` + 4 digits), known `reason` and description length checked at the boundary (RT 1.3) | main, intake | ASI08 cascading failure, LLM01 (RT 1.3, 2.7, 2.1) |
 | `audit_protect`: Reset sandbox keeps the audit log and records the reset in the chain | main, db | MAESTRO L5 log tampering (R1) |
