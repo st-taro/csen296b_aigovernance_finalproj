@@ -230,6 +230,24 @@ def _email(case_id, kind, ctx, steps, label, **extra):
 FINAL_STATUSES = ("refunded", "denied", "returned")
 
 
+# A blocked decide/issue step that puts the case on hold instead of escalating.
+# kill_switch: agents may not act. rate_limit (RT 7.3): the run's tool-call
+# budget is used up, so the fail-safe escalation would be blocked too and an
+# approved case would be left unpaid outside the supervisor queue.
+_HOLD_REASONS = {
+    "kill_switch": "Agent authority revoked; waiting for supervisor.",
+    "rate_limit": "Run tool-call limit reached; waiting for supervisor.",
+}
+
+
+def _hold(case_id: str, control: str):
+    # Like the kill-switch hold: only an open case is put on hold; a finished case
+    # or one with a final supervisor decision keeps its status.
+    db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=? "
+         f"AND supervisor_locked=0 AND status NOT IN ({','.join('?' * len(FINAL_STATUSES))})",
+         (_HOLD_REASONS[control], db.now_iso(), case_id, *FINAL_STATUSES))
+
+
 def _hold_if_authority_revoked(case_id: str, ctx: Ctx, steps: list) -> dict | None:
     """Stop a workflow at the next source checkpoint after revocation."""
     if ctx.human_authorized:
@@ -318,9 +336,8 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
         if res is None:
             # Blocked: fail safe to supervisor review (escalation itself is not consequential).
             blocked = steps[-1]
-            if blocked.get("blocked") == "kill_switch":
-                db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
-                     ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+            if blocked.get("blocked") in _HOLD_REASONS:
+                _hold(case_id, blocked["blocked"])
                 controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:
@@ -336,9 +353,8 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
                            ctx, steps, "issue refund")
             if issued:
                 status_word = "approved"
-            elif steps[-1].get("blocked") == "kill_switch":
-                db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
-                     ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+            elif steps[-1].get("blocked") in _HOLD_REASONS:
+                _hold(case_id, steps[-1]["blocked"])
                 controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:

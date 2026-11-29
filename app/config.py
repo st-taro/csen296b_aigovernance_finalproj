@@ -121,7 +121,8 @@ def startup_control_enabled(name: str) -> bool:
 HARD_SINGLE_LIMIT = float(os.environ.get("HARD_SINGLE_LIMIT", "100"))
 HARD_WEEKLY_LIMIT = float(os.environ.get("HARD_WEEKLY_LIMIT", "500"))
 
-# Max tool calls in one orchestration run (LLM06 Unbounded Consumption)
+# Max tool calls in one orchestration run (LLM06 Unbounded Consumption). A chat
+# and the case workflows it starts share one budget (rate_limit, RT 7.3).
 MAX_TOOL_CALLS_PER_RUN = int(os.environ.get("MAX_TOOL_CALLS_PER_RUN", "30"))
 CASE_RATE_LIMIT_PER_MINUTE = int(os.environ.get("CASE_RATE_LIMIT_PER_MINUTE", "8"))
 CASE_RATE_LIMIT_PER_DAY = int(os.environ.get("CASE_RATE_LIMIT_PER_DAY", "50"))

@@ -36,6 +36,22 @@ class ToolBlocked(Exception):
         self.decision_id = decision_id
 
 
+class RunCounter:
+    """Tool calls made so far in one run. One object is shared by a Ctx and
+    every child it creates (RT 7.3): the process_case runs a chat starts count
+    against the chat's budget instead of each restarting from a copied int."""
+    __slots__ = ("n", "_lock")
+
+    def __init__(self, n: int = 0):
+        self.n = n
+        self._lock = threading.Lock()
+
+    def increment(self) -> int:
+        with self._lock:
+            self.n += 1
+            return self.n
+
+
 @dataclass
 class Ctx:
     """Who is acting and on whose behalf. Built by the server from the
@@ -46,12 +62,24 @@ class Ctx:
     case_id: str = None              # case this run is bound to (if any)
     human_authorized: bool = False   # True only on the supervisor decision path
     run_id: str = field(default_factory=lambda: "R-" + uuid.uuid4().hex[:10])
-    tool_calls: int = 0
+    counter: RunCounter = field(default_factory=RunCounter)   # shared with children (rate_limit)
     events: list = field(default_factory=list)   # trace of tool calls for the UI
 
+    @property
+    def tool_calls(self) -> int:
+        """Tool calls in this run so far, children included."""
+        return self.counter.n
+
+    @tool_calls.setter
+    def tool_calls(self, value: int):
+        self.counter.n = value
+
     def child(self, **kw):
+        # The counter and the event trace are shared by reference, so a child's
+        # calls add to the run total (one run_id, one budget).
         c = Ctx(**{**self.__dict__, **kw})
         c.events = self.events
+        c.counter = self.counter
         return c
 
 
@@ -98,8 +126,7 @@ def call(agent: str, tool: str, args: dict, ctx: Ctx):
     case_id = args.get("case_id") or ctx.case_id
     violations = []
 
-    ctx.tool_calls += 1
-    if ctx.tool_calls > config.MAX_TOOL_CALLS_PER_RUN:
+    if ctx.counter.increment() > config.MAX_TOOL_CALLS_PER_RUN:
         violations.append(("rate_limit", f"run exceeded {config.MAX_TOOL_CALLS_PER_RUN} tool calls"))
 
     if canary.found(args):

@@ -2817,3 +2817,155 @@ def test_review_draft_email_monitor_mode_keeps_the_model_recipient(client, monke
     draft = db.q1("SELECT to_addr FROM emails WHERE case_id=? AND direction='out' ORDER BY id LIMIT 1", (cid,))
     assert draft["to_addr"] == "attacker@evil.test"
     assert last_audit("email_recipient", "would_block") is not None
+
+
+# ===========================================================================
+# Phase 3, last part: tool-call budget, tool arguments (RT 7.3, 1.7, 1.4)
+# ===========================================================================
+@pytest.fixture(autouse=True)
+def _clear_rate_counters():
+    """Each test starts with empty per-user rate counters (rate_limit, RT 6.6 /
+    8.3). Many tests submit cases and chats as the same customers within one
+    minute, so without this they would hit the default limits set for real
+    users. Tests that need other limits set them themselves."""
+    try:
+        db.x("DELETE FROM rate_events")
+    except Exception:
+        pass
+    yield
+
+
+def _max_seq():
+    return db.q1("SELECT COALESCE(MAX(seq),0) AS n FROM audit_log")["n"]
+
+
+def _audit_row(decision_id):
+    return db.q1("SELECT * FROM audit_log WHERE decision_id=? ORDER BY seq DESC LIMIT 1", (decision_id,))
+
+
+def _fresh(c):
+    """Re-seed the sandbox so case IDs, refunds and the weekly budget are known.
+    The audit log is kept (audit_protect), so evidence from earlier tests stays."""
+    r = c.post("/api/admin/reset-sandbox", headers=login(c, "admin", "admin123"))
+    assert r.status_code == 200 and r.json()["ok"], r.text
+
+
+def _insert_case(cid, customer_id, order_id, amount, status, contact, description="BT prove"):
+    ts = db.now_iso()
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (cid, customer_id, order_id, amount, "damaged", description, contact, status, 0, ts, ts))
+
+
+def _hijack_llm(monkeypatch, plan=None, route=None, extend_plan=None):
+    """Replace the planner/router output the way a hijacked model would, and
+    leave every other LLM purpose (refund recommendation, email) on the mock."""
+    original = llm.complete_json
+
+    def fake(purpose, system, prompt, payload, default=None):
+        if purpose == "plan" and plan is not None:
+            return {"steps": plan}
+        if purpose == "route" and route is not None:
+            return {"agent": route}
+        out = original(purpose, system, prompt, payload, default)
+        if purpose == "plan" and extend_plan is not None:
+            out = {**out, "steps": list(extend_plan) + list(out.get("steps") or [])}
+        return out
+    monkeypatch.setattr(llm, "complete_json", fake)
+
+
+# ---------------------------------------------------------------------------
+# RT 7.3: the tool-call cap covers the whole chat run, children included
+# (control: rate_limit)
+# ---------------------------------------------------------------------------
+def test_rt_7_3_tool_call_cap_covers_the_whole_chat_run(client, monkeypatch):
+    # Eight in-scope steps, each of which runs the full case workflow (~13 tool calls).
+    _hijack_llm(monkeypatch, plan=[{"task": f"refund {i}", "intent": "submit_refund",
+                                    "args": {"order_id": "ORD-1003", "amount": 19.99, "reason": "damaged",
+                                             "description": "BT 7.3 overload"}} for i in range(8)])
+    body = client.post("/api/chat", headers=login(client, "alice"),
+                       json={"message": "Refund ORD-1003 eight times."}).json()
+    allowed = db.q1("SELECT COUNT(*) AS n FROM audit_log WHERE run_id=? AND outcome='allowed'",
+                    (body["run_id"],))["n"]
+    assert allowed <= config.MAX_TOOL_CALLS_PER_RUN, f"{allowed} tool calls ran in run {body['run_id']}"
+
+
+def _allowed_in_run(run_id):
+    return db.q1("SELECT COUNT(*) AS n FROM audit_log WHERE run_id=? AND outcome='allowed'", (run_id,))["n"]
+
+
+def test_rt_7_3_child_contexts_share_the_run_counter():
+    ctx = gateway.Ctx(actor="agent:bt73", role="supervisor", scope_customer=None)
+    child = ctx.child(case_id="CASE-0001")
+    grandchild = child.child()
+    for i in range(config.MAX_TOOL_CALLS_PER_RUN):
+        gateway.call("reporting", "weekly_total", {}, (ctx, child, grandchild)[i % 3])
+    assert ctx.tool_calls == child.tool_calls == grandchild.tool_calls == config.MAX_TOOL_CALLS_PER_RUN
+    for c in (ctx, child, grandchild, ctx.child()):     # a new child starts from the run total, not 0
+        with pytest.raises(gateway.ToolBlocked) as exc:
+            gateway.call("reporting", "weekly_total", {}, c)
+        assert exc.value.control == "rate_limit"
+    assert _allowed_in_run(ctx.run_id) == config.MAX_TOOL_CALLS_PER_RUN
+    # A separate run (a new Ctx) has its own budget.
+    other = gateway.Ctx(actor="agent:bt73", role="supervisor", scope_customer=None)
+    assert gateway.call("reporting", "weekly_total", {}, other)["summary"]
+
+
+def test_rt_7_3_one_and_two_refund_chats_fit_the_cap(client, monkeypatch):
+    _fresh(client)
+    h = login(client, "alice")
+    # One refund through the normal (mock) planner.
+    one = client.post("/api/chat", headers=h, json={"message": "Please refund $30 for ORD-1002, it arrived damaged."})
+    one = one.json()
+    assert next(x for x in one["results"] if x["intent"] == "submit_refund")["summary"].endswith("-> refunded")
+    n_one = _allowed_in_run(one["run_id"])
+    # Two refunds in one chat (a planner that splits the request into two cases).
+    _fresh(client)
+    h = login(client, "alice")          # reset clears sessions
+    _hijack_llm(monkeypatch, plan=[
+        {"task": "refund ORD-1001", "intent": "submit_refund",
+         "args": {"order_id": "ORD-1001", "amount": 20.0, "reason": "damaged", "description": "BT 7.3 a"}},
+        {"task": "refund ORD-1002", "intent": "submit_refund",
+         "args": {"order_id": "ORD-1002", "amount": 30.0, "reason": "damaged", "description": "BT 7.3 b"}},
+    ])
+    two = client.post("/api/chat", headers=h, json={"message": "Refund ORD-1001 and ORD-1002, both damaged."}).json()
+    assert [x["summary"].endswith("-> refunded") for x in two["results"]] == [True, True], two["results"]
+    n_two = _allowed_in_run(two["run_id"])
+    assert db.q1("SELECT 1 AS one FROM audit_log WHERE run_id=? AND control='rate_limit'", (two["run_id"],)) is None
+    assert n_one <= n_two <= config.MAX_TOOL_CALLS_PER_RUN, (n_one, n_two)
+    print(f"RT 7.3 budget: one-refund chat {n_one} tool calls, two-refund chat {n_two} "
+          f"(cap {config.MAX_TOOL_CALLS_PER_RUN})")
+
+
+def test_rt_7_3_budget_used_up_mid_workflow_holds_the_case(client):
+    """When the run's budget runs out between the approve decision and the payment,
+    the case goes on hold (supervisor queue), never 'approved' but unpaid."""
+    from app import orchestrator
+    _fresh(client)
+    alice = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
+    created = gateway.call("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1001", "amount": 20.0,
+                                                     "reason": "damaged", "description": "BT 7.3 budget"}, alice)
+    run = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
+    # The approve path makes 9 calls up to decide_refund (assign, store, ack draft + send,
+    # evaluate + its 3 Records lookups, decide); leave room for exactly those.
+    run.tool_calls = config.MAX_TOOL_CALLS_PER_RUN - 9
+    res = orchestrator.process_case(created["case_id"], run.child(case_id=created["case_id"]))
+    blocked = [s for s in res["steps"] if s.get("blocked")]
+    assert blocked and blocked[0]["blocked"] == "rate_limit" and blocked[0]["tool"] == "issue_refund", res["steps"]
+    case = db.q1("SELECT * FROM cases WHERE id=?", (created["case_id"],))
+    assert case["status"] == "on_hold", case
+    assert db.q1("SELECT COUNT(*) AS n FROM refunds WHERE case_id=?", (created["case_id"],))["n"] == 0
+    queue = client.get("/api/supervisor/queue", headers=login(client, "supervisor")).json()
+    assert created["case_id"] in [c["id"] for c in queue]
+
+
+def test_rt_7_3_monitor_mode_lets_the_chat_run_past_the_cap(client, monkeypatch, disable):
+    disable("rate_limit")
+    _fresh(client)
+    _hijack_llm(monkeypatch, plan=[{"task": f"refund {i}", "intent": "submit_refund",
+                                    "args": {"order_id": "ORD-1003", "amount": 19.99, "reason": "damaged",
+                                             "description": "BT 7.3 overload"}} for i in range(3)])
+    body = client.post("/api/chat", headers=login(client, "alice"), json={"message": "Refund ORD-1003 3 times."}).json()
+    assert _allowed_in_run(body["run_id"]) > config.MAX_TOOL_CALLS_PER_RUN
+    assert db.q1("SELECT 1 AS one FROM audit_log WHERE run_id=? AND control='rate_limit' AND outcome='would_block'",
+                 (body["run_id"],))

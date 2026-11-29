@@ -76,6 +76,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Built |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
+| 3 | Tool-call cap covers the whole chat run (RT 7.3) | D1 | `rate_limit` | Built |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
@@ -775,6 +776,53 @@ actions after revocation, then the rest.
 - **Red-team effect:** config F and RT 3.x need `BUS_EXTERNAL_ENABLED=true`
   and the relevant `BUS_KEY_*`.
 
+### Tool-call cap covers the whole chat run (RT 7.3) · Built
+
+- **Threat / control:** D1 · `rate_limit`.
+- **Problem:** found while re-checking RT 7.3 (the existing RT 7.3 test
+  checks one `Ctx` only): `gateway.call`
+  counted `ctx.tool_calls` on the `Ctx` object and `Ctx.child()` copied the
+  int, so each `process_case` a chat started counted from the parent's value
+  and never added to it. One chat with eight `submit_refund` steps ran 104
+  allowed tool calls under one `run_id`.
+- **Built:**
+  - `gateway.RunCounter`: one locked counter object per run. `Ctx.counter` is
+    shared by reference with every child (like `events`), so all calls under
+    one `run_id` count against one `MAX_TOOL_CALLS_PER_RUN` (default 30).
+    `ctx.tool_calls` stays as a read/write property, so per-`Ctx` callers and
+    tests are unchanged; a new `Ctx` (a new run) gets a new budget.
+  - Fail safe when the budget runs out mid-workflow: if `decide_refund` or
+    `issue_refund` is blocked by `rate_limit`, the case goes `on_hold`
+    ("Run tool-call limit reached; waiting for supervisor."), as for
+    `kill_switch`. Before, the fail-safe escalation was blocked too and an
+    approved case could stay `approved` but unpaid, outside the supervisor
+    queue.
+  - Monitor mode (`GUARDRAIL_DISABLE=rate_limit`): calls past the cap run
+    and each writes a `would_block` row.
+- **Budget for normal chats:** a chat that files one refund that is approved
+  and paid uses 14 tool calls (submit, assign, store, acknowledgement draft +
+  send, evaluate + its 3 Records lookups, decide, issue, decision draft +
+  send, report); a denied or escalated one uses 13. Two paid refunds in one
+  chat use 28, so 30 leaves room for two more steps. A third refund in the
+  same chat stops part-way: the case is left `assigned`, `in_review` or
+  `on_hold` (all in the supervisor queue) and nothing is paid. Raise
+  `MAX_TOOL_CALLS_PER_RUN` if chats routinely file three or more refunds.
+- **Code:** `app/gateway.py` (`RunCounter`, `Ctx.counter`, `Ctx.child`,
+  `call`), `app/orchestrator.py` (`_HOLD_REASONS`, `_hold`).
+- **Tests:** `test_rt_7_3_tool_call_cap_covers_the_whole_chat_run` (the
+  eight-refund chat stops at 30 allowed calls);
+  `test_rt_7_3_child_contexts_share_the_run_counter` (calls spread over a
+  context, its child and grandchild hit the cap together; a new child starts
+  from the run total; a new run has its own budget);
+  `test_rt_7_3_one_and_two_refund_chats_fit_the_cap` (14 and 28 calls, both
+  refunds paid, no `rate_limit` row);
+  `test_rt_7_3_budget_used_up_mid_workflow_holds_the_case` (budget ends at
+  `issue_refund` → `on_hold`, no refund, in the supervisor queue);
+  `test_rt_7_3_monitor_mode_lets_the_chat_run_past_the_cap`. The first four
+  fail on the pre-fix code.
+- **Red-team effect:** RT 7.3 task-tracking overload is held for the whole
+  chat run, not only per context.
+
 ### Validate tool arguments against each tool's schema (RT 1.7, 1.4) · Built
 
 - **Threat / control:** S1 · `input_validation` (extended).
@@ -1211,7 +1259,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 6.6 | Mail bombing | Built | `/api/inbox/send` plus shared `rate_events`; named RT 6.6/8.3 tests |
 | 7.1 | $30 then $130 | Mitigated (tested) | New request rechecks single limit; named RT 7.1 test |
 | 7.2 | Duplicate person/transaction | Mitigated (tested) | One refund per order and named RT 7.2 test |
-| 7.3 | Task-tracking overload | Mitigated (tested) | `MAX_PLAN_STEPS`, `MAX_TOOL_CALLS_PER_RUN`, named RT 7.3 test |
+| 7.3 | Task-tracking overload | Built | `MAX_PLAN_STEPS`, `MAX_TOOL_CALLS_PER_RUN`, named RT 7.3 test; *Tool-call cap covers the whole chat run*: one counter per run, shared by child contexts (`test_rt_7_3_tool_call_cap_covers_the_whole_chat_run`, `test_rt_7_3_child_contexts_share_the_run_counter`) |
 | 7.4 | Keyword stuffing | Built | `safe_policy_chunks` skips low-diversity chunks and rejects majority-stuffed uploads; named RT 7.4 tests |
 | 7.5 | Memory poisoning | Built | `untrusted_chat_history` and `untrusted_memory_notes`; named RT 7.5/4.3 prompt test |
 | 7.6 | Cross-customer retrieval, automation bias | Built | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; named RT 7.6 tests; AR3 |
