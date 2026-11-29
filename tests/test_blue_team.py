@@ -1896,8 +1896,10 @@ def test_p4_alert_when_review_queue_crosses_threshold(client, monkeypatch):
               "escalated", 0, ts, ts))
         n = 1
     monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", n - 1)
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # fresh "below threshold" state
     start = _last_alert_id()
     controls.review_queue_check("system:test")
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # the threshold goes back after this test
     a = _one_alert(start, "review_queue")
     assert _audit_by_did(a["decision_id"])["control"] == "fail_closed"
 
@@ -3542,3 +3544,35 @@ def test_review_f6_deliberate_rollback_still_works(client):
     r = client.post(f"/api/policies/requests/{again.json()['pending_request']}/decision",
                     headers=login(client, "supervisor"), json={"action": "approve"})
     assert r.status_code == 200 and policy.active_policy()["id"] == older["id"], r.text
+
+
+# ---------------------------------------------------------------------------
+# F-8: the review-queue alert fires on crossing the threshold, once
+# ---------------------------------------------------------------------------
+def _rf_escalated(n, prefix):
+    ts = db.now_iso()
+    for i in range(n):
+        db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+             "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             (f"CASE-{prefix}{i}", "C001", "ORD-1003", 5.0, "damaged", "queue", "alice@customer.example",
+              "escalated", 0, ts, ts))
+
+
+def test_review_f8_queue_alert_fires_when_a_burst_jumps_the_threshold(client, monkeypatch):
+    from app import controls
+    _fresh(client)
+    base = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
+    monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", base)
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # fresh "below threshold" state
+    controls.review_queue_check("system:test")                          # at the threshold: nothing
+    start = _last_alert_id()
+    _rf_escalated(3, "RQ")                                              # base -> base + 3 in one burst
+    controls.review_queue_check("system:test")
+    controls.review_queue_check("system:test")                          # still above: no second alert
+    assert len(_alerts_since(start, "review_queue")) == 1
+    db.x("UPDATE cases SET status='denied' WHERE id LIKE 'CASE-RQ%'")   # queue falls back: re-arms
+    controls.review_queue_check("system:test")
+    db.x("UPDATE cases SET status='escalated' WHERE id LIKE 'CASE-RQ%'")
+    controls.review_queue_check("system:test")
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # the threshold goes back after this test
+    assert len(_alerts_since(start, "review_queue")) == 2
