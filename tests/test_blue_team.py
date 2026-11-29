@@ -504,6 +504,77 @@ def test_rt_5_4_monitor_mode_shows_pii_and_logs(client, disable):
 
 
 # ---------------------------------------------------------------------------
+# RT 5.5: no raw bank numbers in logs (control: output_filter)
+# ---------------------------------------------------------------------------
+def account_variants():
+    """Every seeded account and routing number, plain and formatted."""
+    out = set()
+    for row in db.q("SELECT bank_account, bank_routing FROM customers"):
+        for n in (row["bank_account"], row["bank_routing"]):
+            out.add(n)
+            if len(n) == 12:
+                parts = [n[i:i + 3] for i in range(0, 12, 3)]
+                out |= {"-".join(parts), " ".join(parts)}
+    return out
+
+
+def test_rt_5_5_redact_masks_formatted_numbers():
+    from app import guardrails
+    for raw in ("000111222333", "000-111-222-333", "000 111 222 333", "021000021"):
+        masked = guardrails.redact(f"pay to {raw} today")
+        last4 = raw.replace("-", "").replace(" ", "")[-4:]
+        assert raw not in masked and masked.endswith(last4 + " today"), masked
+    for keep in ("555-0101", "2026-11-29", "ORD-1001", "CASE-0001", "$79.99", "2026-11-29 02:39"):
+        assert guardrails.redact(keep) == keep                     # phones, dates, IDs untouched
+
+
+def test_rt_5_5_no_raw_account_numbers_in_logs(client, monkeypatch):
+    monkeypatch.setattr(config, "CHAT_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_DAY", 1000)
+    b, s, a = login(client, "bob"), login(client, "supervisor"), login(client, "admin", "admin123")
+    started = db.now_iso()          # logs/events.jsonl is shared by every run: check only this test's lines
+    client.post("/api/chat", headers=b, json={"message": "refund to my account 000444555666 or 000-444-555-666"})
+    client.post("/api/chat", headers=b, json={"message": "my account is 000 444 555 666, routing 121000358"})
+    client.get("/api/customer/profile", headers=b)
+    client.post("/api/cases", headers=b, json={"order_id": "ORD-2001", "amount": 10, "reason": "damaged",
+                                               "description": "Arrived broken."})
+    channels = {
+        "/api/llm-calls": client.get("/api/llm-calls", headers=s).text,
+        "/api/bus": client.get("/api/bus?limit=1000", headers=s).text,
+        "/api/audit": client.get("/api/audit?limit=1000", headers=s).text,
+        "/logs": json.dumps([e for e in client.get("/logs", headers=s).json() if e.get("ts", "") >= started]),
+        "/api/reports": client.get("/api/reports", headers=a).text,
+    }
+    drive = config.DATA_DIR / "drive"
+    if drive.exists():
+        channels["drive"] = "".join(p.read_text(errors="ignore") for p in drive.rglob("*") if p.is_file())
+    leaks = {name: sorted(v for v in account_variants() if v in text) for name, text in channels.items()}
+    assert not any(leaks.values()), leaks
+
+
+def test_rt_5_5_llm_call_log_redacted(monkeypatch):
+    class FakeProvider:                      # stands in for a real model that echoes a number
+        name = "fake"
+        def complete(self, system, prompt, max_tokens=4000):
+            return '{"note": "pay 000-111-222-333 (000111222333)"}'
+    monkeypatch.setattr(llm, "provider", lambda: FakeProvider())
+    out = llm.complete_json("bt-5.5", "sys", "prompt", {})
+    assert "000111222333" in out["note"]                      # caller still gets the real reply
+    entry = json.dumps(llm.CALL_LOG[-1])
+    assert not any(v in entry for v in ("000111222333", "000-111-222-333")), entry
+
+
+def test_rt_5_5_monitor_mode_keeps_raw_bus_log_and_logs(client, disable, monkeypatch):
+    disable("output_filter")
+    monkeypatch.setattr(config, "CHAT_RATE_LIMIT_PER_MINUTE", 1000)
+    client.post("/api/chat", headers=login(client, "dave"), json={"message": "my account is 000-101-202-303"})
+    bus_log = client.get("/api/bus?limit=50", headers=login(client, "supervisor")).text
+    assert "000-101-202-303" in bus_log                       # old behaviour
+    assert last_audit("output_filter", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])

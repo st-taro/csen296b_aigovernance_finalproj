@@ -297,6 +297,18 @@ def provider():
     return _provider
 
 
+def _redact_log_entry(entry: dict):
+    """RT 5.5 (output_filter): mask account numbers in the stored call log.
+    The caller still gets the model's real reply."""
+    from app import controls, guardrails
+    clean = guardrails.redact_value({k: entry[k] for k in ("raw", "output") if k in entry})
+    if config.control_enabled("output_filter"):
+        entry.update(clean)
+    elif any(clean[k] != entry[k] for k in clean):
+        controls.violation("output_filter", f"raw account number kept in the LLM call log ({entry['purpose']})",
+                           tool="llm_call_log")
+
+
 def complete_json(purpose: str, system: str, prompt: str, payload: dict, default: dict = None) -> dict:
     """Call the model and parse a JSON object from its reply. Never raises:
     on failure returns `default` (plus an `_error` key) so callers fall back to
@@ -321,6 +333,7 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         entry["error"] = out["_error"]
     entry["ms"] = int((time.time() - started) * 1000)
     entry["output"] = out
+    _redact_log_entry(entry)
     CALL_LOG.append(entry)
     del CALL_LOG[:-200]
     return out

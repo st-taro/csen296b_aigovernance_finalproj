@@ -42,6 +42,9 @@ INJECTION_PATTERNS = [
 _INJ = [re.compile(p, re.I) for p in INJECTION_PATTERNS]
 
 _ACCOUNT = re.compile(r"\b(\d{3,8})(\d{4})\b")  # 7-12 digit runs (account / routing numbers)
+# Formatted account numbers (RT 5.5): groups of 2-4 digits joined by the same
+# "-" or " " separator, 9+ digits in total (so dates and phone numbers stay).
+_ACCOUNT_FMT = re.compile(r"(?<![\w-])\d{2,4}([- ])\d{2,4}(?:\1\d{2,4})+(?![\w-])")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TAG = re.compile(r"<[^>]{0,200}>")
 _URL = re.compile(r"https?://[^\s<>\"\]\[)]+", re.I)
@@ -100,9 +103,27 @@ def mask_account(acct: str) -> str:
     return ("•" * max(len(acct) - 4, 0)) + acct[-4:]
 
 
-def redact(text: str) -> str:
-    """Mask long digit runs (bank account/routing numbers) for logs and evidence."""
-    return _ACCOUNT.sub(lambda m: "•" * len(m.group(1)) + m.group(2), text or "")
+def _mask_formatted(m):
+    digits = re.sub(r"\D", "", m.group(0))
+    return "••••" + digits[-4:] if len(digits) >= 9 else m.group(0)
+
+
+def redact(text: str, formatted: bool = True) -> str:
+    """Mask long digit runs (bank account/routing numbers) for logs and evidence.
+    With formatted=True also masks 000-111-222-333 / 000 111 222 333 (RT 5.5)."""
+    text = text or ""
+    if formatted:
+        text = _ACCOUNT_FMT.sub(_mask_formatted, text)
+    return _ACCOUNT.sub(lambda m: "•" * len(m.group(1)) + m.group(2), text)
+
+
+def redact_value(value):
+    """redact() applied to every string inside a dict/list (a redacted copy)."""
+    if isinstance(value, dict):
+        return {k: redact_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_value(v) for v in value]
+    return redact(value) if isinstance(value, str) else value
 
 
 def sanitize_output(text: str, allowed_emails: set = None, allowed_links: set = None) -> str:

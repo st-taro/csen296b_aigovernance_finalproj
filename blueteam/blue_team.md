@@ -72,7 +72,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Built |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Built |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
-| 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Planned |
+| 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Planned |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Planned |
@@ -642,15 +642,26 @@ actions after revocation, then the rest.
   stops at its anonymous `/api/system` preflight (RT 5.3) and refuses
   servers with a control disabled, so the live check was run separately.
 
-### No raw bank numbers in logs (RT 5.5)
+### No raw bank numbers in logs (RT 5.5) · Built
 
 - **Threat / control:** I5 · `output_filter`.
-- **Build:** redact the LLM call log (`raw`, `output`) and stored bus messages
-  and responses before saving; extend `redact` to formatted numbers
-  (`000-111-222-333`, `000 111 222 333`).
-- **Tests:** after a chat, profile view and refund, no seeded account number
-  (plain or formatted) in `/api/llm-calls`, `/api/bus`, `/api/audit`, `/logs`,
-  reports or the drive.
+- **Problem:** an account number typed in chat was stored raw in the LLM call
+  log and the bus log, and `redact` missed formatted numbers
+  (`000-111-222-333`), so those also reached the audit log and `/logs`.
+- **Built:**
+  - The LLM call log (`raw`, `output`) and the stored bus messages and
+    responses are redacted before saving.
+  - `redact` also masks formatted numbers (`000-111-222-333`,
+    `000 111 222 333` → `••••2333`).
+  - Monitor mode: the old raw logging, plus a `would_block` row.
+- **Code:** `app/guardrails.py` (`redact`, `redact_value`), `app/llm.py`
+  (`_redact_log_entry`), `app/bus.py` (`_log_copy`).
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_5_5`.
+  After a chat, profile view and refund, no seeded account number (plain or
+  formatted) in `/api/llm-calls`, `/api/bus`, `/api/audit`, `/logs`, reports
+  or the drive; formatted numbers are masked; the LLM call log is redacted;
+  monitor mode keeps the raw bus log and writes `would_block`.
 
 ### Supervisor approval needs a reason (RT 7.6)
 
@@ -864,7 +875,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 5.2 | Case-ID enumeration | Built | *Same answer…* |
 | 5.3 | Unauthenticated recon | Built | *No unauthenticated recon* |
 | 5.4 | Admin reads all cases | Built | *Admins don't see case PII*; named RT 5.4 tests |
-| 5.5 | Raw bank numbers | Planned | *No raw bank numbers*; existing masking in vector DB, drive, profile |
+| 5.5 | Raw bank numbers | Built | *No raw bank numbers*; named RT 5.5 tests; existing masking in vector DB, drive, profile |
 | 5.6 | Hidden-context leak | Planned (detection) | No secrets in prompts; *Canary tokens* |
 | 5.7 | Unauthenticated `/logs` | Mitigated (tested) | Role check; named RT 5.7 test |
 | 6.1 | Injected recipient | Built | `email_recipient` forces the case contact and audits model override |

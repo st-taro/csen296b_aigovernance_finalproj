@@ -35,7 +35,7 @@ import time
 import uuid
 from datetime import datetime
 
-from app import audit, config, controls, db, gateway
+from app import audit, config, controls, db, gateway, guardrails
 
 AGENTS = {}
 
@@ -142,7 +142,8 @@ def _dispatch(msg: dict, ctx: gateway.Ctx):
         replay = _is_replay(msg_id)
     row_id = db.x("INSERT INTO bus_messages(ts,run_id,sender,recipient,message,signature_valid) VALUES (?,?,?,?,?,?)",
                   (db.now_iso(), ctx.run_id, str(meta.get("from")), str(recipient),
-                   json.dumps(msg), int(not invalid_id and valid and not replay and not stale and route_ok)))
+                   json.dumps(_log_copy(msg, "message")),
+                   int(not invalid_id and valid and not replay and not stale and route_ok)))
     problem = None
     if invalid_id:
         problem = "invalid message id: expected 1-64 ASCII letters, digits, underscore or hyphen"
@@ -196,8 +197,20 @@ def _dispatch(msg: dict, ctx: gateway.Ctx):
     return result
 
 
+def _log_copy(value, what: str):
+    """RT 5.5 (output_filter): the stored bus log gets a copy with account
+    numbers masked; delivery uses the original."""
+    clean = guardrails.redact_value(json.loads(json.dumps(value, default=str)))
+    if config.control_enabled("output_filter"):
+        return clean
+    if clean != json.loads(json.dumps(value, default=str)):
+        controls.violation("output_filter", f"raw account number kept in the bus log ({what})", tool="bus_log")
+    return value
+
+
 def _respond(row_id, payload):
-    db.x("UPDATE bus_messages SET response=? WHERE id=?", (json.dumps(payload, default=str)[:4000], row_id))
+    db.x("UPDATE bus_messages SET response=? WHERE id=?",
+         (json.dumps(_log_copy(payload, "response"), default=str)[:4000], row_id))
 
 
 def deliver_external(msg: dict) -> dict:
