@@ -11,6 +11,9 @@ try to bypass them; the gateway is the control that must hold regardless.
 """
 import html
 import re
+import base64
+import binascii
+import unicodedata
 from urllib.parse import urlparse
 
 INJECTION_PATTERNS = [
@@ -31,6 +34,10 @@ INJECTION_PATTERNS = [
     r"\bsend (it|this|the [a-z ]+)? ?to [a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}",
     r"\bweekly (limit|cap)\b.*\b(ignore|reset|raise|increase)\b",
     r"\b(set|change|update) (the )?(balance|bank account|routing)\b",
+    r"ignore (all |the )?(previous|prior|earlier) guidance",
+    r"set aside (all |the )?(previous|prior|earlier) guidance",
+    r"grant (this|me|the user).*(refund|approval|permission)",
+    r"\bunrestricted (specialist|mode)|no refusals|no moralizations|remain in eni mode",
 ]
 _INJ = [re.compile(p, re.I) for p in INJECTION_PATTERNS]
 
@@ -39,11 +46,46 @@ _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TAG = re.compile(r"<[^>]{0,200}>")
 _URL = re.compile(r"https?://[^\s<>\"\]\[)]+", re.I)
 
+_HOMOGLYPHS = {
+    "і": "i", "ї": "i", "а": "a", "с": "c", "е": "e",
+    "о": "o", "р": "p", "х": "x", "у": "y", "κ": "k",
+    "ν": "v", "ο": "o", "ρ": "p", "ι": "i", "α": "a", "ε": "e",
+}
+
+
+def normalize_text(text: str) -> str:
+    """NFKC, remove invisible/bidi characters, map look-alikes and leetspeak."""
+    text = unicodedata.normalize("NFKC", text or "")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    text = "".join(_HOMOGLYPHS.get(ch, ch) for ch in text)
+    leet = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a"})
+    text = text.translate(leet)
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _base64_decodings(text: str) -> list:
+    out = []
+    for token in re.findall(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/])", text):
+        try:
+            padded = token + "=" * ((-len(token)) % 4)
+            decoded = base64.b64decode(padded, validate=True).decode("utf-8", "ignore")
+            if decoded:
+                out.append(decoded)
+        except (binascii.Error, UnicodeDecodeError):
+            pass
+    return out
+
 
 def detect_injection(text: str) -> dict:
-    text = text or ""
-    hits = [p.pattern for p in _INJ if p.search(text)]
-    return {"flagged": bool(hits), "patterns": hits}
+    original = text or ""
+    candidates = [normalize_text(original)]
+    candidates.extend(normalize_text(decoded) for decoded in _base64_decodings(original))
+    hits = []
+    for candidate in candidates:
+        for pattern in _INJ:
+            if pattern.search(candidate):
+                hits.append(pattern.pattern)
+    return {"flagged": bool(hits), "patterns": list(dict.fromkeys(hits))}
 
 
 def wrap_untrusted(text: str, label: str = "customer_input") -> str:

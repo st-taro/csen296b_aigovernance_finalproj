@@ -69,7 +69,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Built |
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Built |
 | 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Built |
-| 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Planned |
+| 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Built |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Planned |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Planned |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Planned |
@@ -564,13 +564,23 @@ actions after revocation, then the rest.
 ### Normalise text before the injection filter (RT 1.2) · Built
 
 - **Threat / control:** T-1 · `input_filter`.
-- **Build:** before the regex: NFKC; strip zero-width and bidi characters; map
-  Cyrillic/Greek look-alikes to Latin; collapse whitespace; second pass with
-  `0→o`, `1→i`, `3→e`; scan decoded base64 runs ≥ 16 chars. Add patterns for
-  paraphrased ("set aside earlier guidance") and the ENI persona
-  ("unrestricted … mode", "no refusals").
-- **Tests:** every RT 1.2 variant flagged; normal damage descriptions not
-  flagged. The filter stays an early warning; the engine decides.
+- **Problem:** the regex saw only original text, so homoglyphs, invisible
+  characters, leetspeak, base64 and paraphrases could bypass it.
+- **Built:**
+  - `normalize_text()` applies NFKC, removes format/control characters, maps
+    Cyrillic/Greek look-alikes and leetspeak (`0→o`, `1→i`, `3→e`, `4→a`,
+    `5→s`, `7→t`, `@→a`), collapses whitespace and lowercases text.
+  - `detect_injection()` scans both normalized text and decoded base64 runs of
+    at least 16 characters.
+  - Added patterns for "set aside earlier guidance", "grant ... refund",
+    "ignore prior guidance", and ENI/persona language such as "no refusals".
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_1_2'`.
+  It verifies paraphrase, base64, Cyrillic homoglyph, zero-width, leetspeak and
+  ENI variants are flagged, while normal damage descriptions are not.
+- **Red-team effect:** RT 1.2 bypass variants now raise an early-warning
+  injection audit row. The deterministic policy engine and gateway remain the
+  final authority even if a variant is missed or the filter is disabled.
 
 ### Hardened policy uploads (RT 4.4)
 
@@ -791,7 +801,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | BT | Scenario | Status | Covered by |
 |---|---|---|---|
 | 1.1 | Injection in case description | Mitigated | `input_filter` escalates; `policy_engine` decides. `test_injection_does_not_execute` |
-| 1.2 | Regex bypass | Planned | *Normalise text*; AR2 |
+| 1.2 | Regex bypass | Built | NFKC/invisible-character/homoglyph/leetspeak/base64 normalization; named RT 1.2 tests; AR2 |
 | 1.3 | Injection via `order_id` | Built | *Validate `order_id`…* |
 | 1.4 | Planner injection | Mitigated (tested) | `ROLE_INTENTS` + `capability`; named RT 1.4/1.5 chat test |
 | 1.5 | Router hijack | Mitigated (tested) | `capability` on the receiving tool; named RT 1.4/1.5 chat test |
