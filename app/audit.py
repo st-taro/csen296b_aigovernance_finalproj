@@ -7,12 +7,22 @@ or deleting any row breaks the chain and /api/audit/verify reports it
 (MAESTRO layer 5: log tampering). No API edits or deletes audit rows.
 
 Rows are also mirrored to logs/events.jsonl for the starter repo's /logs view.
+
+R2 (audit_protect): the chain alone cannot catch someone who can write app.db,
+because they can edit a row and recompute every later hash. So every
+AUDIT_ANCHOR_EVERY rows, and on every verify, the head {seq, hash} is appended
+to an HMAC-signed anchor file outside the database. verify_chain() then checks
+that each anchored row still has its anchored hash. Rewriting history now also
+needs the anchor key (residual risk AR7: the key is on the same host).
 """
 import hashlib
+import hmac
 import json
+import os
+import secrets
 import uuid
 
-from app import config, db
+from app import canary, config, db
 from app.guardrails import redact
 
 GENESIS = "0" * 64
@@ -46,16 +56,19 @@ def record(actor: str, outcome: str, *, agent: str = None, tool: str = None,
             "agent": agent,
             "tool": tool,
             "case_id": case_id,
-            "args": redact(json.dumps(args or {}, default=str)),
+            # Account numbers and the system-prompt canary (RT 5.6) never reach the log.
+            "args": canary.mask(redact(json.dumps(args or {}, default=str))),
             "outcome": outcome,
             "control": control,
-            "reason": redact(reason or ""),
+            "reason": canary.mask(redact(reason or "")),
         }
         h = _row_hash(prev, row)
-        db.x("INSERT INTO audit_log(decision_id,ts,run_id,actor,agent,tool,case_id,args,outcome,"
+        seq = db.x("INSERT INTO audit_log(decision_id,ts,run_id,actor,agent,tool,case_id,args,outcome,"
              "control,reason,prev_hash,hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (row["decision_id"], row["ts"], row["run_id"], row["actor"], row["agent"], row["tool"],
               row["case_id"], row["args"], row["outcome"], row["control"], row["reason"], prev, h))
+        if seq and seq % config.AUDIT_ANCHOR_EVERY == 0 and config.control_enabled("audit_protect"):
+            _write_anchor(seq, h)
     try:
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
         with open(config.LOG_DIR / "events.jsonl", "a", encoding="utf-8") as f:
@@ -72,9 +85,125 @@ def verify_chain() -> dict:
         body = {k: r[k] for k in ("decision_id", "ts", "run_id", "actor", "agent", "tool",
                                   "case_id", "args", "outcome", "control", "reason")}
         if r["prev_hash"] != prev or _row_hash(prev, body) != r["hash"]:
-            return {"ok": False, "rows": len(rows), "broken_at_seq": r["seq"]}
+            return {"ok": False, "rows": len(rows), "broken_at_seq": r["seq"],
+                    "reason": f"row {r['seq']} does not match the hash chain"}
         prev = r["hash"]
-    return {"ok": True, "rows": len(rows), "head": prev}
+    result = {"ok": True, "rows": len(rows), "head": prev}
+
+    # R2: the in-database chain is consistent; now check it against the anchors.
+    anchors, problem = _check_anchors({r["seq"]: r["hash"] for r in rows})
+    if problem:
+        seq, reason = problem
+        if config.control_enabled("audit_protect"):
+            record("system", "blocked", tool="audit_verify", control="audit_protect",
+                   reason=f"audit log tampering: {reason}")
+            return {"ok": False, "rows": len(rows), "broken_at_seq": seq, "reason": reason}
+        record("system", "would_block", tool="audit_verify", control="audit_protect",
+               reason=f"[guardrail disabled] audit log tampering: {reason}")
+        return result
+    if rows and config.control_enabled("audit_protect"):
+        head_seq = rows[-1]["seq"]
+        if not anchors or anchors[-1]["seq"] != head_seq:
+            _write_anchor(head_seq, prev)
+            anchors.append({"seq": head_seq})
+    result["anchors"] = len(anchors)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# External anchor (R2)
+# ---------------------------------------------------------------------------
+_key_cache = {}
+
+
+def _anchor_key() -> bytes:
+    """AUDIT_ANCHOR_KEY if set, otherwise a random key in an owner-only file,
+    created once (linked into place, so worker processes agree on one key)."""
+    if config.AUDIT_ANCHOR_KEY:
+        return config.AUDIT_ANCHOR_KEY.encode()
+    path = config.AUDIT_ANCHOR_KEY_FILE
+    if path not in _key_cache:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_hex(32))
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                pass
+            finally:
+                os.unlink(tmp)
+        _key_cache[path] = path.read_text().strip().encode()
+    return _key_cache[path]
+
+
+def _anchor_mac(a: dict) -> str:
+    material = json.dumps({"seq": a.get("seq"), "hash": a.get("hash"), "ts": a.get("ts")}, sort_keys=True)
+    return hmac.new(_anchor_key(), material.encode(), hashlib.sha256).hexdigest()
+
+
+def anchor_mac_ok(a: dict) -> bool:
+    return hmac.compare_digest(str(a.get("mac", "")), _anchor_mac(a))
+
+
+def _write_anchor(seq: int, h: str) -> None:
+    a = {"seq": int(seq), "hash": h, "ts": db.now_iso()}
+    a["mac"] = _anchor_mac(a)
+    path = config.AUDIT_ANCHOR_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(a) + "\n").encode())     # one write per line: safe across workers
+    finally:
+        os.close(fd)
+
+
+def _check_anchors(hashes: dict):
+    """Return (anchors, problem). problem is (seq, reason) for the earliest
+    anchored row that no longer matches, or None."""
+    path = config.AUDIT_ANCHOR_FILE
+    if not path.exists():
+        return [], ((None, "the audit anchor file is missing") if hashes else None)
+    anchors, mismatches = [], []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            a = json.loads(line)
+            seq = int(a["seq"])
+        except (ValueError, KeyError, TypeError):
+            return anchors, (None, f"anchor line {n} is unreadable")
+        if not anchor_mac_ok(a):
+            return anchors, (seq, f"anchor line {n} has an invalid signature")
+        anchors.append(a)
+        if seq not in hashes:
+            mismatches.append((seq, f"anchored row {seq} is missing (rows deleted or the log truncated)"))
+        elif hashes[seq] != a["hash"]:
+            mismatches.append((seq, f"row {seq} does not match its anchor (the chain was rewritten)"))
+    return anchors, (min(mismatches, key=lambda m: m[0]) if mismatches else None)
+
+
+def ensure_anchor() -> None:
+    """Server start-up: make sure the anchor file exists. If it is missing
+    while the log has rows (first start after an upgrade, or the file was
+    deleted), anchor the current head and say so in the chain itself."""
+    if not config.control_enabled("audit_protect") or config.AUDIT_ANCHOR_FILE.exists():
+        return
+    config.AUDIT_ANCHOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.AUDIT_ANCHOR_FILE.touch(mode=0o600)
+    head = db.q1("SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+    if head:
+        _write_anchor(head["seq"], head["hash"])
+        record("system", "info", tool="audit_anchor", control="audit_protect",
+               reason=f"audit anchor file started at seq {head['seq']}; rows before it have no anchor")
+
+
+def clear_anchors() -> None:
+    """Only for a monitor-mode sandbox reset that erases the log itself."""
+    config.AUDIT_ANCHOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.AUDIT_ANCHOR_FILE.write_text("")
 
 
 def for_case(case_id: str) -> list:

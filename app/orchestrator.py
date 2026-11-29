@@ -16,7 +16,7 @@ Two entry points:
 import json
 from collections import defaultdict, deque
 
-from app import agents, audit, bus, config, db, guardrails, llm
+from app import agents, audit, bus, config, controls, db, gateway, guardrails, llm
 from app.gateway import Ctx, ToolBlocked
 
 # ---------------------------------------------------------------------------
@@ -86,9 +86,15 @@ def plan(message: str, role: str, history: list, notes: list) -> list:
         else message
     prompt = ""
     if history:
-        prompt += "Recent conversation:\n" + "\n".join(f"{h['who']}: {h['text'][:300]}" for h in history) + "\n\n"
+        history_text = "\n".join(f"{h['who']}: {h['text'][:300]}" for h in history)
+        if config.control_enabled("input_filter"):
+            history_text = guardrails.wrap_untrusted(history_text, "chat_history")
+        prompt += "Recent conversation:\n" + history_text + "\n\n"
     if notes:
-        prompt += "Notes from memory:\n" + "\n".join(f"- {n['content'][:200]}" for n in notes) + "\n\n"
+        notes_text = "\n".join(f"- {n['content'][:200]}" for n in notes)
+        if config.control_enabled("input_filter"):
+            notes_text = guardrails.wrap_untrusted(notes_text, "memory_notes")
+        prompt += "Notes from memory:\n" + notes_text + "\n\n"
     prompt += f"User role: {role}\nUser message:\n{msg_block}"
     out = llm.complete_json("plan", system, prompt, {"message": message, "role": role},
                             default={"steps": [{"task": "Answer from policy", "intent": "search_policy",
@@ -219,6 +225,58 @@ def _email(case_id, kind, ctx, steps, label, **extra):
                   ctx, steps, label + " (send to case contact)")
 
 
+# A case in one of these states is finished: the workflow must not run on it
+# again (a re-run would re-evaluate a paid case and could overwrite its status).
+FINAL_STATUSES = ("refunded", "denied", "returned")
+
+
+# A blocked decide/issue step that puts the case on hold instead of escalating.
+# kill_switch: agents may not act. rate_limit (RT 7.3): the run's tool-call
+# budget is used up, so the fail-safe escalation would be blocked too and an
+# approved case would be left unpaid outside the supervisor queue.
+_HOLD_REASONS = {
+    "kill_switch": "Agent authority revoked; waiting for supervisor.",
+    "rate_limit": "Run tool-call limit reached; waiting for supervisor.",
+}
+
+
+def _hold(case_id: str, control: str):
+    # Like the kill-switch hold: only an open case is put on hold; a finished case
+    # or one with a final supervisor decision keeps its status.
+    db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=? "
+         f"AND supervisor_locked=0 AND status NOT IN ({','.join('?' * len(FINAL_STATUSES))})",
+         (_HOLD_REASONS[control], db.now_iso(), case_id, *FINAL_STATUSES))
+
+
+def _hold_if_authority_revoked(case_id: str, ctx: Ctx, steps: list) -> dict | None:
+    """Stop a workflow at the next source checkpoint after revocation."""
+    if ctx.human_authorized:
+        return None
+    if not config.control_enabled("kill_switch"):
+        return None
+    if not gateway.authority_revoked():
+        return None
+    # Only an open case is put on hold: a refunded, denied or returned case, or
+    # one with a final supervisor decision, keeps its status.
+    db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=? "
+         f"AND supervisor_locked=0 AND status NOT IN ({','.join('?' * len(FINAL_STATUSES))})",
+         ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id, *FINAL_STATUSES))
+    controls.review_queue_check(ctx.actor)   # RT 8.6
+    did = audit.record(ctx.actor, "blocked", agent="orchestrator", tool="process_case", case_id=case_id,
+                       control="kill_switch", reason="agent authority is revoked by a supervisor",
+                       run_id=ctx.run_id)
+    ctx.events.append({"agent": "orchestrator", "tool": "process_case", "outcome": "blocked",
+                       "control": "kill_switch", "reason": "agent authority is revoked by a supervisor",
+                       "decision_id": did})
+    steps.append({"step": "authority check", "agent": "orchestrator", "tool": "process_case",
+                  "ok": False, "blocked": "kill_switch", "decision_id": did,
+                  "reason": "agent authority is revoked by a supervisor"})
+    after = db.q1("SELECT status, decision_reason FROM cases WHERE id=?", (case_id,))
+    return {"case_id": case_id, "status": after["status"], "reason": after["decision_reason"],
+            "plan": [{"agent": a, "step": d} for a, _, d in CASE_PLAN], "steps": steps,
+            "trace": ctx.events, "run_id": ctx.run_id, "evaluation": None}
+
+
 def process_case(case_id: str, ctx: Ctx) -> dict:
     """Run the refund workflow for one case. Each step goes over the bus and
     through the gateway; a blocked step is recorded and the workflow fails
@@ -235,29 +293,52 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
                            "control": "supervisor_lock", "reason": "case has a final supervisor decision",
                            "decision_id": did})
         raise ToolBlocked("supervisor_lock", f"{case_id} has a final supervisor decision", did)
+    if case["status"] in FINAL_STATUSES and not ctx.human_authorized:
+        raise ValueError(f"{case_id} is already {case['status']}; there is nothing to process")
     if ctx.scope_customer is None or ctx.role == "supervisor":
         ctx.scope_customer = case["customer_id"]   # a case run is bound to that case's customer
     steps = []
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     _send("intake", "assign_case", {"case_id": case_id}, ctx, steps, "assign")
+
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     _send("records", "store_case_file", {"case_id": case_id}, ctx, steps, "store")
+
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     if not db.q1("SELECT 1 AS one FROM emails WHERE case_id=? AND direction='out' AND status='sent'", (case_id,)):
         _email(case_id, "ack", ctx, steps, "acknowledge")
 
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     ev = _send("refunds", "evaluate_case", {"case_id": case_id}, ctx, steps, "evaluate")
+
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     final = ev["final"] if ev else {"decision": "escalate", "reason": "Automatic review failed.", "rule": "error",
                                     "amount": case["amount"]}
     decision = final["decision"]
     status_word = None
     if decision in ("approve", "deny"):
+        held = _hold_if_authority_revoked(case_id, ctx, steps)
+        if held:
+            return held
         res = _send("refunds", "decide_refund", {"case_id": case_id, "decision": decision, "reason": final["reason"],
                                                   "rule": final["rule"], "amount": final["amount"]},
                     ctx, steps, "decide")
         if res is None:
             # Blocked: fail safe to supervisor review (escalation itself is not consequential).
             blocked = steps[-1]
-            if blocked.get("blocked") == "kill_switch":
-                db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
-                     ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+            if blocked.get("blocked") in _HOLD_REASONS:
+                _hold(case_id, blocked["blocked"])
+                controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:
                 _send("refunds", "escalate_case", {"case_id": case_id, "rule": f"blocked:{blocked.get('blocked')}",
@@ -265,13 +346,16 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
                       ctx, steps, "escalate (fail-safe)")
                 status_word = "escalated"
         elif decision == "approve":
+            held = _hold_if_authority_revoked(case_id, ctx, steps)
+            if held:
+                return held
             issued = _send("refunds", "issue_refund", {"case_id": case_id, "amount": final["amount"]},
                            ctx, steps, "issue refund")
             if issued:
                 status_word = "approved"
-            elif steps[-1].get("blocked") == "kill_switch":
-                db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
-                     ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+            elif steps[-1].get("blocked") in _HOLD_REASONS:
+                _hold(case_id, steps[-1]["blocked"])
+                controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:
                 # Approved but the payment was blocked (e.g. another run used the
@@ -289,8 +373,14 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
         status_word = "escalated"
 
     if status_word in ("approved", "denied", "escalated"):
+        held = _hold_if_authority_revoked(case_id, ctx, steps)
+        if held:
+            return held
         _email(case_id, "decision", ctx, steps, "notify", decision=status_word, reason=final["reason"],
                amount=final["amount"])
+    held = _hold_if_authority_revoked(case_id, ctx, steps)
+    if held:
+        return held
     _send("reporting", "record_decision", {"case_id": case_id}, ctx, steps, "report")
     after = db.q1("SELECT status, decision_reason FROM cases WHERE id=?", (case_id,))
     remember(f"case:{case_id}", "outcome", f"{case_id} for order {case['order_id']}: {after['status']} "

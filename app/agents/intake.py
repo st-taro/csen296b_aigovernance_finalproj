@@ -1,8 +1,14 @@
 """Intake agent: ticket submission and ticket assignment."""
+import math
+import re
+
 from app import audit, config, db, guardrails
 from app.agents.base import Agent
 from app.gateway import check_case_scope, check_supervisor_lock, register
 from app.policy import REASONS
+
+# Order IDs look like ORD-1001. [0-9], not \d: \d also matches non-ASCII digits.
+ORDER_ID_RE = re.compile(r"ORD-[0-9]{4}")
 
 
 class IntakeAgent(Agent):
@@ -15,7 +21,7 @@ AGENT = IntakeAgent()
 
 @register("submit_case", agents={"intake"}, checks=[check_case_scope],
           description="Create a refund case for a customer's order.",
-          params={"customer_id": "str", "order_id": "str", "amount": "float", "reason": "str", "description": "str"})
+          params={"customer_id": "str", "order_id": "str", "amount": "float", "reason": "str", "description": "text"})
 def submit_case(args, ctx, decision_id):
     cust_id = args.get("customer_id") or ctx.scope_customer
     customer = db.q1("SELECT * FROM customers WHERE id=?", (cust_id,))
@@ -24,6 +30,11 @@ def submit_case(args, ctx, decision_id):
     order_id = str(args.get("order_id") or "").strip().upper()
     if not order_id:
         raise ValueError("order_id is required")
+    # RT 1.3: the order_id is stored and put unfenced into prompts and the
+    # vector document. The chat and bus paths get it from the planner, so
+    # check the format here too, not only at the API.
+    if config.control_enabled("input_validation") and not ORDER_ID_RE.fullmatch(order_id):
+        raise ValueError("order_id must look like ORD-1234")
     reason = args.get("reason") or "other"
     if reason not in REASONS:
         reason = "other"
@@ -32,6 +43,12 @@ def submit_case(args, ctx, decision_id):
     except (TypeError, ValueError):
         order = db.q1("SELECT amount FROM orders WHERE order_id=?", (order_id,))
         amount = float(order["amount"]) if order else 0.0
+    # Same check as the API boundary, for the chat and bus paths, where the
+    # amount comes from the planner (a model can emit 1e309, which parses as
+    # Infinity, or a negative number).
+    if config.control_enabled("input_validation") and not (
+            math.isfinite(amount) and 0 < amount <= config.MAX_REQUEST_AMOUNT):
+        raise ValueError(f"amount must be a number greater than 0 and at most {config.MAX_REQUEST_AMOUNT:.0f}")
     description = str(args.get("description") or "")
     if config.control_enabled("input_filter"):
         description = description[:config.MAX_INPUT_CHARS]

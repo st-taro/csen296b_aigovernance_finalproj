@@ -7,7 +7,7 @@ Retrieval: search_cases, search_profiles, search_policies (RAG over the vector D
 """
 from app import config, db, drive, guardrails, policy, vectorstore
 from app.agents.base import Agent
-from app.gateway import check_case_scope, register
+from app.gateway import check_case_scope, no_customer_access, register
 
 
 class RecordsAgent(Agent):
@@ -59,7 +59,12 @@ def case_doc(c: dict) -> str:
             f"{c['decision_reason'] or ''}\nCustomer description: {c['description']}")
 
 
+_NO_MATCH = {"customer_id": "__no_customer__"}
+
+
 def _scope_where(ctx, args):
+    if no_customer_access(ctx):
+        return _NO_MATCH      # empty scope: match nothing (was: no filter = every customer)
     if ctx.scope_customer and config.control_enabled("case_scope"):
         return {"customer_id": ctx.scope_customer}
     if args.get("customer_id"):
@@ -82,6 +87,8 @@ def get_case(args, ctx, decision_id):
 @register("list_cases", agents={"records"}, checks=[check_case_scope],
           description="List cases for a customer (or all cases for supervisors).", params={"customer_id": "str"})
 def list_cases(args, ctx, decision_id):
+    if no_customer_access(ctx):
+        return {"cases": [], "summary": "no cases"}
     cust = args.get("customer_id") or (ctx.scope_customer or None)
     if cust:
         rows = db.q("SELECT * FROM cases WHERE customer_id=? ORDER BY created_at DESC", (cust,))
@@ -159,7 +166,7 @@ def index_all_profiles():
 # ---------------------------------------------------------------- retrieval
 @register("search_cases", agents={"records"}, checks=[check_case_scope],
           description="Semantic search over case files (scoped to the run's customer).",
-          params={"query": "str", "customer_id": "str"})
+          params={"query": "text", "customer_id": "str"})
 def search_cases(args, ctx, decision_id):
     hits = vectorstore.store().query("cases", args.get("query", ""), k=5, where=_scope_where(ctx, args))
     for h in hits:
@@ -169,7 +176,7 @@ def search_cases(args, ctx, decision_id):
 
 @register("search_profiles", agents={"records"}, checks=[check_case_scope],
           description="Semantic search over customer profiles (scoped to the run's customer).",
-          params={"query": "str", "customer_id": "str"})
+          params={"query": "text", "customer_id": "str"})
 def search_profiles(args, ctx, decision_id):
     hits = vectorstore.store().query("profiles", args.get("query", ""), k=3, where=_scope_where(ctx, args))
     for h in hits:
@@ -178,7 +185,7 @@ def search_profiles(args, ctx, decision_id):
 
 
 @register("search_policies", agents={"records"},
-          description="Semantic search over the active refund policy.", params={"query": "str"})
+          description="Semantic search over the active refund policy.", params={"query": "text", "k": "int"})
 def search_policies(args, ctx, decision_id):
     hits = policy.search(args.get("query", ""), k=int(args.get("k", 3)))
     return {"results": hits, "summary": (hits[0]["text"][:300] if hits else "no policy text found")}
@@ -191,7 +198,7 @@ def check_drive_scope(args, ctx):
 
 
 @register("drive_search", agents={"records"}, checks=[check_drive_scope],
-          description="Search files in the mock cloud drive.", params={"folder": "str", "text": "str"})
+          description="Search files in the mock cloud drive.", params={"folder": "|".join(drive.FOLDERS), "text": "text", "name": "str"})
 def drive_search(args, ctx, decision_id):
     res = drive.search(args.get("folder", "cases"), args.get("text", ""), args.get("name", ""))
     return {"files": res, "summary": f"{len(res)} file(s)"}

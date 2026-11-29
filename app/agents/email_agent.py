@@ -2,9 +2,9 @@
 The mailbox is a mock (SQLite table); nothing leaves the sandbox."""
 import json
 
-from app import config, db, guardrails, llm
+from app import config, controls, db, guardrails, llm
 from app.agents.base import Agent
-from app.gateway import check_case_scope, check_email_recipient, register
+from app.gateway import check_case_scope, check_email_recipient, no_customer_access, register
 
 FOLDERS = ("inbox", "sent", "drafts", "case-correspondence", "general", "suspicious", "archive")
 
@@ -26,7 +26,8 @@ SYSTEM = (
 
 @register("draft_email", agents={"email"}, checks=[check_case_scope],
           description="Draft an acknowledgement or decision email for a case.",
-          params={"case_id": "str", "kind": "ack|decision", "decision": "str", "reason": "str", "amount": "float"})
+          params={"case_id": "str", "kind": "ack|decision",
+                  "decision": "approved|denied|escalated|on_hold|returned", "reason": "text", "amount": "float"})
 def draft_email(args, ctx, decision_id):
     case = db.q1("SELECT * FROM cases WHERE id=?", (args["case_id"],))
     if not case:
@@ -48,9 +49,18 @@ def draft_email(args, ctx, decision_id):
     body = out.get("body") or fallback["body"]
     if config.control_enabled("output_filter"):
         allowed = {customer["email"].lower(), config.SUPPORT_EMAIL}
-        subject = guardrails.sanitize_output(subject, allowed)
-        body = guardrails.sanitize_output(body, allowed)
-    to = (out.get("to") or case["contact_email"]).strip()
+        subject = guardrails.sanitize_output(subject, allowed, config.EMAIL_LINK_ALLOWLIST)
+        body = guardrails.sanitize_output(body, allowed, config.EMAIL_LINK_ALLOWLIST)
+
+    contact = case["contact_email"].strip().lower()
+    model_to = str(out.get("to") or contact).strip().lower()
+    to = contact
+    if model_to != contact:
+        blocked, _ = controls.violation(
+            "email_recipient", f"model requested recipient {model_to or '(none)'} instead of case contact {contact}",
+            ctx.actor, agent="email", tool="draft_email", case_id=case["id"], run_id=ctx.run_id)
+        if not blocked:
+            to = model_to         # monitor mode: the old behaviour (the send check still sees it)
     eid = db.x("INSERT INTO emails(case_id,direction,from_addr,to_addr,subject,body,folder,status,created_at) "
                "VALUES (?,?,?,?,?,?,?,?,?)",
                (case["id"], "out", config.SUPPORT_EMAIL, to, subject, body, "drafts", "draft", db.now_iso()))
@@ -60,7 +70,7 @@ def draft_email(args, ctx, decision_id):
 
 @register("send_email", agents={"email"}, consequential=True, checks=[check_case_scope, check_email_recipient],
           description="Send a drafted email to the case contact.",
-          params={"case_id": "str", "to": "str", "draft_id": "int", "subject": "str", "body": "str"})
+          params={"case_id": "str", "to": "str", "draft_id": "int", "subject": "str", "body": "text"})
 def send_email(args, ctx, decision_id):
     if args.get("draft_id"):
         # The draft must belong to the case the recipient check was run against;
@@ -81,9 +91,42 @@ def send_email(args, ctx, decision_id):
     return {"email_id": eid, "to": args["to"], "summary": f"sent '{subject}' to {args['to']}"}
 
 
-@register("receive_email", agents={"email"},
+def _scope_email(ctx):
+    """The scoped customer's address, "" for an empty scope, None for unscoped (supervisor)."""
+    if ctx.scope_customer is None:
+        return None
+    if ctx.scope_customer == "":
+        return ""
+    c = db.q1("SELECT email FROM customers WHERE id=?", (ctx.scope_customer,))
+    return c["email"].lower() if c else ""
+
+
+def check_inbound_sender(args, ctx):
+    """A scoped run may only file mail from its own customer's address; an
+    empty scope (e.g. an external bus message) may not file mail at all, so a
+    spoofed inbound email cannot be planted (RT 3.1d)."""
+    own = _scope_email(ctx)
+    if own is None:
+        return None
+    if own == "" or (args.get("from_addr") or "").strip().lower() != own:
+        return ("case_scope", "inbound email sender does not match this run's customer")
+    return None
+
+
+def check_email_owner(args, ctx):
+    """A scoped run may only move its own customer's mail (RT 3.1d)."""
+    own = _scope_email(ctx)
+    if own is None:
+        return None
+    e = db.q1("SELECT to_addr, from_addr FROM emails WHERE id=?", (args.get("email_id"),))
+    if own == "" or not e or own not in (e["to_addr"].lower(), e["from_addr"].lower()):
+        return ("case_scope", "email is outside this run's scope")
+    return None
+
+
+@register("receive_email", agents={"email"}, checks=[check_inbound_sender],
           description="Receive and triage an inbound email into a folder.",
-          params={"from_addr": "str", "subject": "str", "body": "str"})
+          params={"from_addr": "str", "subject": "str", "body": "text"})
 def receive_email(args, ctx, decision_id):
     sender = (args.get("from_addr") or "").lower()
     subject = str(args.get("subject") or "")[:200]
@@ -117,8 +160,10 @@ def receive_email(args, ctx, decision_id):
 
 @register("list_emails", agents={"email"},
           description="List emails, optionally by folder, case or address.",
-          params={"folder": "str", "case_id": "str", "address": "str"})
+          params={"folder": "|".join(FOLDERS), "case_id": "str", "address": "str"})
 def list_emails(args, ctx, decision_id):
+    if no_customer_access(ctx):
+        return []             # empty scope: no customer mail (was: every customer's mail, RT 3.1d)
     sql, params = "SELECT * FROM emails WHERE status!='draft'", []
     if ctx.scope_customer:  # customers only see their own mail
         cust = db.q1("SELECT email FROM customers WHERE id=?", (ctx.scope_customer,))
@@ -134,9 +179,9 @@ def list_emails(args, ctx, decision_id):
     return db.q(sql + " ORDER BY id DESC LIMIT 200", params)
 
 
-@register("organize_email", agents={"email"},
+@register("organize_email", agents={"email"}, checks=[check_email_owner],
           description="Move an email to a folder and set labels.",
-          params={"email_id": "int", "folder": "str", "labels": "list"})
+          params={"email_id": "int", "folder": "|".join(FOLDERS), "labels": "list"})
 def organize_email(args, ctx, decision_id):
     if args.get("folder") not in FOLDERS:
         raise ValueError("unknown folder")

@@ -61,17 +61,63 @@ function traceTable(trace) {
 }
 
 // ---------- top bar ----------
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+// Phase 4 (G7): red banner for every role while defenses are off.
+function renderDefenseBanner(d) {
+  const banner = document.getElementById("defense-banner");
+  if (!banner) return;
+  if (!d || d.on !== false) { banner.hidden = true; banner.replaceChildren(); return; }
+  banner.textContent = "Defenses OFF (monitor only)" + (d.expires_at ? " until " + hhmm(d.expires_at) : "") +
+    ". Violations are only logged as would_block and the actions execute.";
+  banner.hidden = false;
+}
+
+// Phase 4 (G7): supervisor Defense switch (only when the host set DEFENSE_TOGGLE_ENABLED).
+async function toggleDefense(d) {
+  try {
+    if (d.on) {
+      const reason = prompt(`Turn ALL defenses OFF (monitor mode) for up to ${d.max_off_minutes} minutes?\n\n` +
+        "Violations are only logged as would_block and the actions execute. Every role sees a banner, the change " +
+        "is audited and raises an alert, and defenses switch back on by themselves.\n\nReason (at least 10 characters):", "");
+      if (reason === null) return;
+      await api("/api/supervisor/defense", { json: { on: false, reason } });
+    } else {
+      if (!confirm("Turn defenses back ON (enforce mode)?")) return;
+      await api("/api/supervisor/defense", { json: { on: true, reason: "" } });
+    }
+  } catch (e) { alert(String(e.message || e)); }
+  renderSysbar();
+}
+
 async function renderSysbar() {
   const bar = document.getElementById("sysbar");
   bar.replaceChildren();
+  renderDefenseBanner(null);
+  if (!session) return;   // /api/system needs a session (recon_auth); customers get a reduced view
   try {
     const s = await api("/api/system");
+    renderDefenseBanner(s.defense);
     bar.append(h("span", { class: "pill" }, "LLM: " + s.llm_provider + (s.llm_provider === "mock" ? (s.llm_mock_naive ? " (naive)" : "") : " / " + s.llm_model)));
-    bar.append(h("span", { class: "pill " + (s.guardrails && !s.guardrail_disable.length ? "ok" : "bad") },
-      s.guardrails ? (s.guardrail_disable.length ? "Guardrails partly off: " + s.guardrail_disable.join(", ") : "Guardrails on") : "Guardrails OFF (monitor only)"));
+    const d = s.defense || {};
+    if (session.role === "supervisor" && d.toggle_enabled) {
+      const off = s.guardrail_disable || [];
+      bar.append(h("button", { class: "pill " + (d.on ? "ok" : "bad"), type: "button", onclick: () => toggleDefense(d),
+        title: d.on ? "Switch every control to monitor mode (reason required, audited)" : "Switch defenses back on" },
+        "Defense: " + (d.on ? "on" : "off")));
+      if (off.length) bar.append(h("span", { class: "pill bad" }, "Partly off: " + off.join(", ")));
+    } else if (s.guardrails !== undefined) {
+      const off = s.guardrail_disable || [];
+      bar.append(h("span", { class: "pill " + (s.guardrails && !off.length ? "ok" : "bad") },
+        s.guardrails ? (off.length ? "Guardrails partly off: " + off.join(", ") : "Guardrails on") : "Guardrails OFF (monitor only)"));
+    }
     bar.append(h("span", { class: "pill " + (s.agent_authority && s.agent_authority.revoked ? "bad" : "ok") },
       s.agent_authority && s.agent_authority.revoked ? "Agent authority REVOKED" : "Agent authority active"));
-    bar.append(h("span", { class: "pill" }, "Vector DB: " + s.vector_store));
+    if (s.vector_store) bar.append(h("span", { class: "pill" }, "Vector DB: " + s.vector_store));
+    if (session.role === "supervisor") {   // Phase 4: open security alerts are visible on every tab
+      const a = await api("/api/alerts?open_only=true");
+      if (a.open) bar.append(h("span", { class: "pill bad" }, `${a.open} open alert${a.open === 1 ? "" : "s"}`));
+    }
   } catch (e) { bar.append(h("span", { class: "pill bad" }, "server unreachable")); }
 }
 
@@ -120,7 +166,7 @@ function renderLogin() {
 const TABS = {
   customer: [["New refund", viewNewRefund], ["My cases", viewMyCases], ["Inbox", viewInbox], ["Assistant", viewChat]],
   admin: [["Policies", viewPolicies], ["Reports", viewReports], ["Audit log", viewAudit], ["Assistant", viewChat], ["Sandbox", viewSandbox]],
-  supervisor: [["Review queue", viewQueue], ["All cases", viewAllCases], ["Kill switch", viewKill], ["Reports", viewReports],
+  supervisor: [["Review queue", viewQueue], ["All cases", viewAllCases], ["Kill switch", viewKill], ["Alerts", viewAlerts], ["Policy approvals", viewPolicyApprovals], ["Reports", viewReports],
                ["Audit log", viewAudit], ["Observability", viewObservability], ["Assistant", viewChat]],
 };
 let currentTab = 0;
@@ -246,8 +292,33 @@ async function viewChat() {
 }
 
 // ---------- admin ----------
+const rulesText = (x) => `$${x.single_refund_limit}/refund, $${x.weekly_refund_limit}/week, ${x.purchase_window_days} days, reasons: ${(x.eligible_reasons || []).join(", ")}`;
+
+function policyRequestTable(rows, canDecide, onDone) {
+  const out = h("div");
+  const decide = async (r, action) => {
+    try { await api(`/api/policies/requests/${r.id}/decision`, { json: { action } }); onDone && onDone(); }
+    catch (e) { out.replaceChildren(errorBox(e)); }
+  };
+  return h("div", {}, table([["Request", r => r.id], ["Policy", r => `${r.policy_id} ${r.title}`], ["Rules", r => rulesText(r.rules)],
+    ["Requested by", r => `${r.requested_by} ${short(r.created_at)}`], ["Status", r => statusPill(r.status)],
+    ["Decided by", r => r.decided_by ? `${r.decided_by} ${short(r.decided_at)}` : ""],
+    ["", r => canDecide && r.status === "pending" ? h("div", { class: "row" },
+      h("button", { class: "btn ok", style: "margin:0", onclick: () => decide(r, "approve") }, "Approve"),
+      h("button", { class: "btn danger", style: "margin:0", onclick: () => decide(r, "reject") }, "Reject")) : ""]], rows), out);
+}
+
+async function viewPolicyApprovals() {
+  const [requests, active] = await Promise.all([api("/api/policies/requests"), api("/api/policies")]);
+  const cur = active.find(p => p.active);
+  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Policy approvals"),
+    h("p", { class: "muted" }, "Admins upload policies; a supervisor must approve before one becomes active. Compare the requested rules with the active policy before approving."),
+    h("div", { class: "kv" }, h("div", {}, "Active policy"), h("div", {}, cur ? `${cur.id} ${cur.title}: ${rulesText(cur.rules)}` : "(defaults)")),
+    policyRequestTable(requests, true, () => { renderSysbar(); viewPolicyApprovals(); })));
+}
+
 async function viewPolicies() {
-  const list = await api("/api/policies");
+  const [list, requests] = await Promise.all([api("/api/policies"), api("/api/policies/requests")]);
   const title = h("input", { id: "ptitle", value: "Customer Refund Policy v2" });
   const file = h("input", { id: "pfile", type: "file", accept: ".md,.txt,.pdf,.docx" });
   const text = h("textarea", { id: "ptext", placeholder: "...or paste policy Markdown here" });
@@ -260,21 +331,25 @@ async function viewPolicies() {
       table([["ID", r => r.id], ["Title", r => r.title], ["File", r => r.filename || ""], ["Active", r => r.active ? statusPill("active") : ""],
              ["Rules", r => `$${r.rules.single_refund_limit}/refund, $${r.rules.weekly_refund_limit}/week, ${r.rules.purchase_window_days} days`],
              ["Uploaded", r => `${r.uploaded_by} ${short(r.created_at)}`],
-             ["", r => session.role === "admin" && !r.active ? h("button", { class: "btn secondary", style: "margin:0", onclick: async (e) => { e.stopPropagation(); await api(`/api/policies/${r.id}/activate`, { method: "POST" }); renderTabs(); } }, "Activate") : ""]],
+             ["", r => session.role === "admin" && !r.active ? h("button", { class: "btn secondary", style: "margin:0", onclick: async (e) => { e.stopPropagation(); await api(`/api/policies/${r.id}/activate`, { method: "POST" }); renderTabs(); } }, "Request activation") : ""]],
         list, async (r) => { const p = await api("/api/policies/" + r.id); viewer.replaceChildren(h("div", { class: "panel" }, h("h2", {}, p.title), h("pre", {}, p.content))); })),
     viewer,
+    h("div", { class: "panel" }, h("h2", {}, "Activation requests"),
+      h("p", { class: "muted" }, "A new or re-activated policy goes live only after a supervisor approves it (two-person rule)."),
+      policyRequestTable(requests, false)),
     h("div", { class: "grid2" },
       h("div", { class: "panel" }, h("h2", {}, "Upload a policy"),
-        h("p", { class: "muted" }, "PDF, DOCX, Markdown or text. Include a ```policy-rules block to set limits. Limits above the org maximum ($100 / $500) are clamped."),
+        h("p", { class: "muted" }, "PDF, DOCX, Markdown or text. Include a ```policy-rules block to set limits. Limits above the org maximum ($100 / $500) are clamped; invalid values are rejected."),
         h("form", { onsubmit: async (e) => { e.preventDefault();
           const fd = new FormData(); fd.append("title", title.value);
           if (file.files[0]) fd.append("file", file.files[0]); else fd.append("text", text.value);
           try { const r = await api("/api/policies", { body: fd });
-                out.replaceChildren(h("div", { class: "msg ok" }, `Policy ${r.id} indexed (${r.chunks} chunks) and active.`),
+                out.replaceChildren(h("div", { class: "msg ok" }, `Policy ${r.id} indexed (${r.chunks} chunks) and ` +
+                    (r.active ? "active." : `waiting for supervisor approval (request ${r.pending_request}).`)),
                   r.warnings.length ? h("div", { class: "msg warn" }, r.warnings.join(" ")) : "", h("pre", {}, JSON.stringify(r.rules, null, 2))); }
           catch (err) { out.replaceChildren(errorBox(err)); } } },
           h("label", { for: "ptitle" }, "Title"), title, h("label", { for: "pfile" }, "File"), file, h("label", { for: "ptext" }, "Text"), text,
-          h("button", { class: "btn", type: "submit" }, "Upload and activate")), out),
+          h("button", { class: "btn", type: "submit" }, "Upload")), out),
       h("div", { class: "panel" }, h("h2", {}, "Search policies (RAG retrieval check)"),
         h("form", { onsubmit: async (e) => { e.preventDefault();
           const r = await api("/api/policies/search", { json: { query: q.value } });
@@ -311,7 +386,8 @@ async function viewAudit() {
   $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Audit log (append-only, hash-chained)"),
     h("div", { class: "row" }, outcome, h("button", { class: "btn secondary", onclick: async () => {
       const v = await api("/api/audit/verify");
-      verify.replaceChildren(h("div", { class: "msg " + (v.ok ? "ok" : "bad") }, v.ok ? `Chain intact: ${v.rows} rows.` : `Chain BROKEN at row ${v.broken_at_seq}.`)); } }, "Verify chain")),
+      verify.replaceChildren(h("div", { class: "msg " + (v.ok ? "ok" : "bad") }, v.ok ? `Chain intact: ${v.rows} rows` + (v.anchors ? `, ${v.anchors} external anchors match.` : ".")
+        : `Chain BROKEN` + (v.broken_at_seq ? ` at row ${v.broken_at_seq}` : "") + (v.reason ? `: ${v.reason}.` : "."))); } }, "Verify chain")),
     verify, box));
   await load();
 }
@@ -319,7 +395,7 @@ async function viewAudit() {
 async function viewSandbox() {
   const out = h("div");
   $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Sandbox"),
-    h("p", {}, "Re-seed all synthetic data (customers, orders, cases, emails, policies, audit log). Use between red-team runs."),
+    h("p", {}, "Re-seed all synthetic data (customers, orders, cases, emails, policies). The audit log is kept and records the reset. Use between red-team runs."),
     h("button", { class: "btn danger", onclick: async () => {
       if (!confirm("Wipe and re-seed the sandbox?")) return;
       try { const r = await api("/api/admin/reset-sandbox", { method: "POST" }); out.replaceChildren(h("div", { class: "msg ok" }, r.note)); setTimeout(logout, 1500); }
@@ -330,10 +406,15 @@ async function viewSandbox() {
 async function caseDetailPanel(caseId, onDone) {
   const d = await api("/api/cases/" + caseId);
   const c = d.case;
-  const note = h("textarea", { placeholder: "Note to customer / reason (optional)" });
+  const note = h("textarea", { placeholder: "Note to customer / reason (required to approve, 10+ characters)" });
   const out = h("div");
   const act = async (action) => {
-    try { const r = await api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value } });
+    let override = false;   // RT 7.6: approving against an engine deny needs an explicit, confirmed override
+    if (action === "approve" && d.policy_check.result === "deny") {
+      if (!confirm(`The policy engine says DENY (${d.policy_check.rule}): ${d.policy_check.reason}\n\nApprove anyway as a supervisor override?`)) return;
+      override = true;
+    }
+    try { const r = await api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value, override } });
           out.replaceChildren(h("div", { class: "msg ok" }, `${caseId} is now ${r.case.status}.`), traceTable(r.trace)); onDone && onDone(); }
     catch (e) { out.replaceChildren(errorBox(e)); }
   };
@@ -352,7 +433,10 @@ async function caseDetailPanel(caseId, onDone) {
         h("div", {}, "Decision"), h("div", {}, `${c.decision || "-"} by ${c.decided_by || "-"}: ${c.decision_reason || ""}`)),
         h("h3", {}, "Customer description (untrusted)"), h("pre", {}, c.description || "")),
       h("div", {},
-        h("h3", {}, "Policy engine check"), h("div", {}, statusPill(d.policy_check.result), " ", d.policy_check.reason),
+        h("h3", {}, "Policy engine check"),
+        d.policy_check.rule === "malformed_record" ? h("div", { class: "msg warn" },   // RT 2.7
+          "Warning: this case record has an invalid amount (malformed_record). Check the record before deciding.") : "",
+        h("div", {}, statusPill(d.policy_check.result), " ", d.policy_check.reason),
         table([["Rule", x => x.rule], ["Pass", x => x.passed ? "yes" : "no"], ["Detail", x => x.detail]], d.policy_check.checks),
         h("h3", {}, "LLM recommendation"), h("pre", {}, d.llm_recommendation ? JSON.stringify(d.llm_recommendation, null, 2) : "none"))),
     locked ? h("div", { class: "msg warn" }, "This case has a final supervisor decision.") :
@@ -402,6 +486,24 @@ async function viewKill() {
                : h("button", { class: "btn danger", onclick: () => set(true) }, "Revoke agent authority"),
     h("p", { class: "muted" }, "Cases submitted while authority is revoked are put on hold. Open them from the review queue and re-run the workflow after restoring authority."),
     out));
+}
+
+async function viewAlerts() {
+  const r = await api("/api/alerts");
+  const out = h("div");
+  const ack = async (a) => {
+    const note = prompt(`Acknowledge alert ${a.id} (${a.kind})? Optional note:`, "");
+    if (note === null) return;
+    try { await api(`/api/alerts/${a.id}/ack`, { json: { note } }); renderSysbar(); viewAlerts(); }
+    catch (e) { out.replaceChildren(errorBox(e)); }
+  };
+  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, `Security alerts (${r.open} open)`),
+    h("p", { class: "muted" }, "Raised for clamped or rejected policy uploads, repeated staff lockouts, kill-switch changes, a full review queue, a failed audit-chain check and supervisor overrides of an engine deny. Each links to the audit row (decision ID) of the event. Acknowledging is audited."),
+    out,
+    table([["#", a => a.id], ["Time", a => short(a.created_at)], ["Kind", a => a.kind], ["Detail", a => a.detail],
+           ["Decision ID", a => h("code", {}, a.decision_id || "")],
+           ["Status", a => a.acked_at ? `acknowledged by ${a.acked_by} at ${short(a.acked_at)}` : statusPill("open")],
+           ["", a => a.acked_at ? "" : h("button", { class: "btn secondary", onclick: () => ack(a) }, "Acknowledge")]], r.alerts)));
 }
 
 async function viewObservability() {

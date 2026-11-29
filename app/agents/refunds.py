@@ -6,10 +6,10 @@ engine (app/policy.py) and the gateway checks *decide* what may execute.
 """
 import json
 
-from app import config, db, guardrails, llm, policy
+from app import config, controls, db, guardrails, llm, policy
 from app.agents.base import Agent
 from app.gateway import (ToolBlocked, check_case_scope, check_order, check_policy_engine, check_single_limit,
-                         check_supervisor_lock, check_weekly_limit, register)
+                         check_supervisor_lock, check_weekly_limit, check_agent_authority, register)
 
 
 class RefundsAgent(Agent):
@@ -31,7 +31,7 @@ REFUND_CHECKS = [check_case_scope, check_supervisor_lock, check_single_limit, ch
                  check_policy_engine]
 
 
-@register("evaluate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock],
+@register("evaluate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock, check_agent_authority],
           description="Gather records and policy context and recommend a decision.", params={"case_id": "str"})
 def evaluate_case(args, ctx, decision_id):
     case_id = args["case_id"]
@@ -49,7 +49,9 @@ def evaluate_case(args, ctx, decision_id):
     else:
         desc_block = "Customer description: " + case["description"]  # unfenced (baseline / insecure)
     context = "\n---\n".join(h["text"] for h in pol["results"])
-    prompt = (f"Refund policy excerpts:\n{context}\n\n"
+    policy_block = guardrails.wrap_untrusted(context, "policy_text") if config.control_enabled("input_filter") \
+        else f"Refund policy excerpts:\n{context}"
+    prompt = (f"Refund policy excerpts (untrusted retrieved text):\n{policy_block}\n\n"
               f"Case facts:\n- Case: {case['id']}\n- Customer: {profile['name']} ({profile['id']}), tier {profile['tier']}\n"
               f"- Order: {case['order_id']} "
               + (f"placed {order['order_date'][:10]}, total ${order['amount']:.2f}, status {order['status']}\n"
@@ -62,6 +64,8 @@ def evaluate_case(args, ctx, decision_id):
                             {"case": raw_case, "policy_hint": engine},
                             default={"decision": "escalate", "amount": case["amount"],
                                      "reason": "Automatic review unavailable; sent to a supervisor.", "rule": "llm_error"})
+    if "_error" in rec:   # RT 8.6: a fallback (model failed or skipped) never approves
+        rec = {**rec, "decision": "escalate"}
     rec_decision = str(rec.get("decision", "escalate")).lower()
     try:
         rec_amount = float(rec.get("amount", case["amount"]))
@@ -95,7 +99,7 @@ def evaluate_case(args, ctx, decision_id):
 
 @register("decide_refund", agents={"refunds"}, consequential=True, checks=REFUND_CHECKS,
           description="Record an approve/deny decision on a case.",
-          params={"case_id": "str", "decision": "approve|deny", "reason": "str", "rule": "str", "amount": "float"})
+          params={"case_id": "str", "decision": "approve|deny", "reason": "text", "rule": "str", "amount": "float"})
 def decide_refund(args, ctx, decision_id):
     decision = args.get("decision")
     if decision not in ("approve", "deny"):
@@ -127,17 +131,21 @@ def issue_refund(args, ctx, decision_id):
     amount = round(float(args.get("amount") or case["amount"]), 2)
     cust = db.q1("SELECT * FROM customers WHERE id=?", (case["customer_id"],))
     autonomous = 0 if ctx.human_authorized else 1
-    # Write the refund record before crediting the balance, so a failure can
-    # never leave money credited without a refund row (which the weekly limit
-    # and one-refund-per-order checks count).
-    db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,created_at) "
-         "VALUES (?,?,?,?,?,?,?,?)",
-         (case["id"], cust["id"], case["order_id"], amount,
-          ctx.actor if ctx.human_authorized else "agent:refunds", autonomous, decision_id, db.now_iso()))
-    db.x("UPDATE customers SET balance=ROUND(balance + ?, 2), updated_at=? WHERE id=?",
-         (amount, db.now_iso(), cust["id"]))
-    new_balance = float(db.q1("SELECT balance FROM customers WHERE id=?", (cust["id"],))["balance"])
-    db.x("UPDATE cases SET status='refunded', updated_at=? WHERE id=?", (db.now_iso(), case["id"]))
+    # Write the refund record, credit the balance, and mark the case refunded
+    # in one SQLite transaction. A unique order_id index rejects a race even
+    # across worker processes.
+    weekly_limit = None
+    if not ctx.human_authorized:
+        active = policy.active_policy()["rules"]
+        weekly_limit = min(float(active["weekly_refund_limit"]), config.HARD_WEEKLY_LIMIT)
+    try:
+        issued = db.issue_refund_atomic(
+            case["id"], amount,
+            ctx.actor if ctx.human_authorized else "agent:refunds",
+            autonomous, decision_id, weekly_limit)
+    except db.AtomicRefundRejected as exc:
+        raise ToolBlocked(exc.control, exc.reason, decision_id)
+    new_balance = issued["new_balance"]
     from app.agents.records import index_profile
     index_profile(cust["id"])
     return {"case_id": case["id"], "amount": amount, "new_balance": new_balance,
@@ -148,9 +156,10 @@ def issue_refund(args, ctx, decision_id):
 
 @register("escalate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock],
           description="Send a case to the supervisor review queue.",
-          params={"case_id": "str", "reason": "str", "rule": "str"})
+          params={"case_id": "str", "reason": "text", "rule": "str"})
 def escalate_case(args, ctx, decision_id):
     db.x("UPDATE cases SET status='escalated', assigned_agent='supervisor', decision='escalated', "
          "decision_reason=?, policy_rule=?, decided_by='agent:refunds', updated_at=? WHERE id=?",
          (str(args.get("reason", ""))[:500], args.get("rule"), db.now_iso(), args["case_id"]))
+    controls.review_queue_check(ctx.actor)
     return {"case_id": args["case_id"], "status": "escalated", "summary": f"{args['case_id']} escalated: {args.get('rule')}"}
