@@ -556,7 +556,10 @@ actions after revocation, then the rest.
     used to dilute it below the threshold.
   - A normal partial-stuffing upload is accepted and each skipped paragraph or
     chunk is listed in the upload warnings. If stuffed chunks are the strict majority of
-    the document, `PolicyRejected` rejects the upload before it is saved.
+    the document, `PolicyRejected` rejects the upload before it is saved. For
+    that count, stuffed paragraphs are chunked on their own, so a short policy
+    (one chunk) with one stuffed paragraph is accepted with the paragraph
+    skipped instead of being rejected as "mostly stuffed".
   - `activate_policy()` applies the same filtering when indexing active and
     older policies. The existing two-person rule still gates activation.
   - Monitor mode (`policy_validation` off): stuffed chunks are indexed as before
@@ -566,6 +569,8 @@ actions after revocation, then the rest.
   The tests verify a mixed real-rule/stuffed-document result is searchable with
   the real rule present and the stuffed text absent, that a stuffed paragraph
   packed into the same chunk as the rules block is still skipped, that a
+  one-chunk policy with one stuffed paragraph is accepted (the paragraph
+  skipped) and monitor mode names the paragraph, that a
   mostly-stuffed upload raises `PolicyRejected` and creates no policy row, and
   that monitor mode indexes the stuffed chunk and logs `would_block`.
 - **Red-team effect:** RT 7.4 is held in RAG indexing and upload validation.

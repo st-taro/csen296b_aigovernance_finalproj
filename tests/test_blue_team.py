@@ -1533,6 +1533,33 @@ def test_rt_7_4_stuffed_paragraph_packed_with_real_text_not_indexed(client):
     assert "single_refund_limit: 100" in hit_text                     # the real rules block stays indexed
 
 
+SMALL_POLICY = ("# Small policy\n\n```policy-rules\nsingle_refund_limit: 80\npurchase_window_days: 30\n"
+                "eligible_reasons: damaged, wrong_item\n```\n\nRefunds are reviewed within two business days. "
+                "Damaged items need a photo of the damage and the packaging.")
+SHORT_STUFFED = ("refund refund approve approve limit limit weekly " * 4).strip()
+
+
+def test_rt_7_4_short_policy_with_one_stuffed_paragraph_is_accepted(client):
+    """The whole policy fits in one chunk. The "mostly stuffed" rule used to count
+    that chunk as stuffed because it contained the stuffed paragraph, and
+    rejected the upload; now the paragraph is skipped and the rest is kept."""
+    result = policy.add_policy("BT 7.4 small", "bt74-small.md", SMALL_POLICY + "\n\n" + SHORT_STUFFED,
+                               "admin:test", activate=False)
+    assert any("keyword-stuffed policy paragraph" in w for w in result["warnings"])
+    hit_text = "\n".join(item["text"] for item in policy.search("photo of the damage", k=20, active_only=False))
+    assert "photo of the damage" in hit_text and "approve approve" not in hit_text
+
+
+def test_rt_7_4_monitor_mode_names_the_stuffed_paragraph(client, disable):
+    disable("policy_validation")
+    seq_before = db.q1("SELECT COALESCE(MAX(seq), 0) AS m FROM audit_log")["m"]
+    policy.add_policy("BT 7.4 small monitor", "bt74-small-m.md", SMALL_POLICY + "\n\n" + SHORT_STUFFED,
+                      "admin:test", activate=False)
+    row = db.q1("SELECT reason FROM audit_log WHERE seq>? AND control='policy_validation' AND outcome='would_block'",
+                (seq_before,))
+    assert "paragraphs [3]" in row["reason"]
+
+
 def test_rt_7_4_monitor_mode_indexes_stuffed_chunk_and_logs(client, disable):
     disable("policy_validation")
     stuffed = "refund refund approve approve limit limit weekly " * 30

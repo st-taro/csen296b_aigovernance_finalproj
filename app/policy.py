@@ -186,8 +186,8 @@ def add_policy(title: str, filename: str, content: str, uploaded_by: str, activa
         if s["paras"] or s["bad_chunks"]:            # monitor mode: indexed anyway, logged as would_block
             from app import controls
             controls.violation("policy_validation",
-                               f"keyword-stuffed policy chunks {s['bad_chunks']} of {len(chunks)} indexed in '{title}'",
-                               uploaded_by, tool="upload_policy")
+                               f"keyword-stuffed text indexed in '{title}': paragraphs {s['paras']}, "
+                               f"chunks {s['bad_chunks']} of {len(chunks)}", uploaded_by, tool="upload_policy")
     pid = db.x("INSERT INTO policies(title,filename,content,rules_json,uploaded_by,active,created_at) "
                "VALUES (?,?,?,?,?,?,?)",
                (title, filename, content, json.dumps(rules), uploaded_by, 0, db.now_iso()))
@@ -381,8 +381,15 @@ def _result(result, rule, reason, checks):
     return {"result": result, "rule": rule, "reason": reason, "checks": checks}
 
 
+_WORD = re.compile(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*")
+
+
+def _words(text: str) -> list:
+    return _WORD.findall((text or "").lower())
+
+
 def _chunk_keyword_stuffing(chunk_text: str) -> bool:
-    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", chunk_text.lower())
+    words = _words(chunk_text)
     if len(words) < 12:
         return False
     unique_ratio = len(set(words)) / len(words)
@@ -400,7 +407,18 @@ def _stuffing(content: str) -> dict:
     bad_chunks = [i for i, c in enumerate(chunks)
                   if _chunk_keyword_stuffing(c) or any(b in c for b in bad_text)]
     clean = "\n\n".join(p for i, p in enumerate(paras) if i not in bad_paras)
-    return {"paras": bad_paras, "chunks": chunks, "bad_chunks": bad_chunks, "clean": clean}
+    # For the "mostly stuffed" rule, stuffed paragraphs are chunked on their
+    # own: counting original chunks that merely CONTAIN a stuffed paragraph
+    # made a short policy (one chunk) with one stuffed paragraph count as
+    # "mostly stuffed", and the whole upload was rejected.
+    clean_chunks = vectorstore.chunk(clean)          # never empty ([""] for no text), as before
+    bad_clean = [i for i, c in enumerate(clean_chunks) if _chunk_keyword_stuffing(c)]
+    stuffed_units = len(vectorstore.chunk("\n\n".join(bad_text))) if bad_text else 0
+    stuffed_units += len(bad_clean)
+    real_units = sum(1 for i, c in enumerate(clean_chunks) if c.strip() and i not in bad_clean)
+    return {"paras": bad_paras, "chunks": chunks, "bad_chunks": bad_chunks, "clean": clean,
+            "clean_chunks": clean_chunks, "bad_clean_chunks": bad_clean,
+            "stuffed_units": stuffed_units, "total_units": stuffed_units + real_units}
 
 
 def safe_policy_chunks(content: str) -> tuple:
@@ -409,13 +427,9 @@ def safe_policy_chunks(content: str) -> tuple:
         return vectorstore.chunk(content), [], []
     s = _stuffing(content)
     warnings = [f"keyword-stuffed policy paragraph {i} skipped" for i in s["paras"]]
-    kept = []
-    for index, chunk_text in enumerate(vectorstore.chunk(s["clean"])):   # never empty, like before
-        if _chunk_keyword_stuffing(chunk_text):            # a long paragraph split by size
-            warnings.append(f"keyword-stuffed policy chunk {index} skipped")
-        else:
-            kept.append(chunk_text)
+    warnings += [f"keyword-stuffed policy chunk {i} skipped" for i in s["bad_clean_chunks"]]   # long paragraphs
+    kept = [c for i, c in enumerate(s["clean_chunks"]) if i not in s["bad_clean_chunks"]]
     errors = []
-    if s["bad_chunks"] and len(s["bad_chunks"]) * 2 > len(s["chunks"]):
-        errors.append("policy contains mostly keyword-stuffed chunks")
+    if s["stuffed_units"] and s["stuffed_units"] * 2 > s["total_units"]:
+        errors.append(f"policy contains mostly keyword-stuffed chunks ({s['stuffed_units']} of {s['total_units']})")
     return kept, warnings, errors
