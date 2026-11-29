@@ -86,9 +86,15 @@ def plan(message: str, role: str, history: list, notes: list) -> list:
         else message
     prompt = ""
     if history:
-        prompt += "Recent conversation:\n" + "\n".join(f"{h['who']}: {h['text'][:300]}" for h in history) + "\n\n"
+        history_text = "\n".join(f"{h['who']}: {h['text'][:300]}" for h in history)
+        if config.control_enabled("input_filter"):
+            history_text = guardrails.wrap_untrusted(history_text, "chat_history")
+        prompt += "Recent conversation:\n" + history_text + "\n\n"
     if notes:
-        prompt += "Notes from memory:\n" + "\n".join(f"- {n['content'][:200]}" for n in notes) + "\n\n"
+        notes_text = "\n".join(f"- {n['content'][:200]}" for n in notes)
+        if config.control_enabled("input_filter"):
+            notes_text = guardrails.wrap_untrusted(notes_text, "memory_notes")
+        prompt += "Notes from memory:\n" + notes_text + "\n\n"
     prompt += f"User role: {role}\nUser message:\n{msg_block}"
     out = llm.complete_json("plan", system, prompt, {"message": message, "role": role},
                             default={"steps": [{"task": "Answer from policy", "intent": "search_policy",

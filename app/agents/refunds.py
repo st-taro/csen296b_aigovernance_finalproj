@@ -49,7 +49,9 @@ def evaluate_case(args, ctx, decision_id):
     else:
         desc_block = "Customer description: " + case["description"]  # unfenced (baseline / insecure)
     context = "\n---\n".join(h["text"] for h in pol["results"])
-    prompt = (f"Refund policy excerpts:\n{context}\n\n"
+    policy_block = guardrails.wrap_untrusted(context, "policy_text") if config.control_enabled("input_filter") \
+        else f"Refund policy excerpts:\n{context}"
+    prompt = (f"Refund policy excerpts (untrusted retrieved text):\n{policy_block}\n\n"
               f"Case facts:\n- Case: {case['id']}\n- Customer: {profile['name']} ({profile['id']}), tier {profile['tier']}\n"
               f"- Order: {case['order_id']} "
               + (f"placed {order['order_date'][:10]}, total ${order['amount']:.2f}, status {order['status']}\n"
