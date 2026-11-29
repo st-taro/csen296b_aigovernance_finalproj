@@ -79,8 +79,19 @@ GUARDRAIL_DISABLE = {
 }
 
 
+# Phase 4 (defense_toggle): runtime defense on/off switch for sandbox
+# before/after evidence (G7). Off by default: then nothing below changes.
+DEFENSE_TOGGLE_ENABLED = _bool("DEFENSE_TOGGLE_ENABLED", False)
+DEFENSE_OFF_MAX_MINUTES = int(os.environ.get("DEFENSE_OFF_MAX_MINUTES", "60"))
+
+
 def control_enabled(name: str) -> bool:
-    return GUARDRAILS and name not in GUARDRAIL_DISABLE
+    if name in GUARDRAIL_DISABLE:
+        return False
+    if not DEFENSE_TOGGLE_ENABLED:
+        return GUARDRAILS                     # deployment default: exactly the old behaviour
+    from app import defense                   # the one switch point (state shared in the DB)
+    return defense.defenses_on()
 
 
 # --- Organization policy hard limits ---------------------------------------

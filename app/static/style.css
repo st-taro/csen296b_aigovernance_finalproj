@@ -59,3 +59,8 @@ details summary { cursor: pointer; color: var(--muted); margin-top: 8px; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
 .kv div:nth-child(odd) { color: var(--muted); }
 @media (max-width: 600px) { main { padding: 10px; } .bubble { max-width: 100%; } }
+
+/* Phase 4: defense switch sits in the header; red banner while defenses are off */
+.sysbar { align-items: center; }
+.sysbar button.btn { margin-top: 0; }
+.defense-banner { margin: 0; border-radius: 0; text-align: center; font-weight: 600; }

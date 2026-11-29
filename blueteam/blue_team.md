@@ -83,7 +83,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Built |
-| 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
+| 4 | Defense on/off switch in the UI (sandbox evidence) | K4 | `defense_toggle` | Built |
 
 ## Rules every defence follows
 
@@ -967,46 +967,53 @@ actions after revocation, then the rest.
 - **Tests:** none; the saved report is the evidence
   (`blueteam/evidence/dependency-audit/README.md`).
 
-### Defense on/off switch in the UI (sandbox evidence)
+### Defense on/off switch in the UI (sandbox evidence) · Built
 
-- **Threat / control:** control tampering (add to the register) · new
+- **Threat / control:** control tampering (register K4) · new
   `defense_toggle` setting.
 - **Goal:** a header button that turns the whole defense layer on or off, so
   the team can demo and collect before/after evidence (config A vs B) without
   restarting the server.
-- **Problem:** the header pill ("Guardrails on" / "Guardrails OFF (monitor
-  only)", `app/static/app.js`) is read-only. The state comes from the
-  `GUARDRAILS` env var at startup, and `app/config.py` states that no API
-  writes it. A runtime switch is a deliberate exception and needs its own
-  safeguards.
-- **Build:**
-  - **Opt-in:** `DEFENSE_TOGGLE_ENABLED=false` by default; when false the
-    endpoint returns 404 and the pill stays read-only.
+- **Built:**
+  - **Opt-in:** `DEFENSE_TOGGLE_ENABLED=false` by default; then the endpoint
+    returns 404, the header label stays read-only and `control_enabled` never
+    reads the switch state (exactly the old behaviour).
   - **State:** `db.set_state("defense", {on, by, at, reason, expires_at})`,
     shared across workers like the kill switch. `GUARDRAILS` sets the startup
-    default; Reset sandbox restores it.
-  - **One switch point:** `config.control_enabled(name)` =
-    effective defense state AND `name not in GUARDRAIL_DISABLE`. Every control
-    already goes through it, so nothing else changes.
-  - **Endpoint:** `POST /api/supervisor/defense {on, reason}`, supervisor only;
-    turning off needs a reason of ≥ 10 chars. Audit row
-    (`control=defense_toggle`) and an alert (Phase 4) on every change.
-  - **Monitor, not removal:** off = monitor mode. Violations still write
+    default; Reset sandbox clears the state, which restores it.
+  - **One switch point:** `config.control_enabled(name)` = effective defense
+    state AND `name not in GUARDRAIL_DISABLE`.
+  - **Endpoint:** `POST /api/supervisor/defense {on, reason}`, supervisor
+    only; turning off needs a reason of ≥ 10 chars. Audit row
+    (`control=defense_toggle`) and an alert on every change. Alerts are off
+    while defenses are off, so the alert is raised just before switching off
+    and just after switching back on.
+  - **Monitor, not removal:** off = monitor mode; violations still write
     `would_block` rows, and the audit chain keeps running.
-  - **Not affected:** sign-in, role checks (`require()`), the kill switch
-    endpoint and this endpoint; they are not named controls.
   - **Auto-revert:** off expires after `DEFENSE_OFF_MAX_MINUTES` (default 60)
-    and switches back on with an audit row.
-  - **UI:** for supervisors (with opt-in), the pill becomes a
-    **Defense: on / off** button with a confirm dialog asking for the reason.
-    Every role sees a red "Defenses OFF (monitor only) until HH:MM" banner while
-    it is off. Agents get no tool for it.
-- **Tests:** endpoint 404 by default; with opt-in, customer and admin → 403,
-  short reason → 400. Supervisor turns off → a $150 autonomous refund executes
-  with a `would_block` row; turn on → the same request is blocked again. Auto-
-  revert after expiry (patched clock). Every change audited. State is read
-  from the DB, so a fresh connection sees it. Existing `GUARDRAIL_DISABLE`
-  monitor-mode tests still pass.
+    and switches back on with an audit row and an alert.
+  - **UI:** with the opt-in, supervisors get a **Defense: on / off** button
+    (prompt for the reason, then a confirm dialog); every role sees a red
+    "Defenses OFF (monitor only) until HH:MM" banner while it is off. Agents
+    get no tool for it.
+  - **While off (sandbox only):** every control is monitor only, including
+    the kill switch (a revocation is logged, not enforced: switch defenses on
+    first) and `audit_protect` (Reset sandbox would wipe the audit log; don't
+    reset during a demo).
+- **Code:** `app/defense.py`, `app/config.py` (`control_enabled`, settings),
+  `app/main.py` (endpoint, `/api/system`), `app/static/app.js`,
+  `app/static/style.css`, `.env.example`, `docs/ARCHITECTURE.md`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k toggle`.
+  Endpoint 404 by default and a stored state is ignored without the opt-in;
+  with opt-in, customer and admin → 403, short reason → 400; supervisor turns
+  off → a hijacked $150 refund executes with `would_block` rows; turn on →
+  the same attack is blocked again; auto-revert after expiry (patched clock);
+  every change audited and alerted; a state written by another connection is
+  seen; `GUARDRAIL_DISABLE` still applies; every role sees the state. Live
+  check: default server → 404 for everyone; opt-in server → off/on/auto-revert
+  with audit rows and alerts; screenshots in `blueteam/evidence/defense-toggle/`
+  (`on-*` and `off-*` for supervisor and customer).
 - **Red-team effect:** configs A and B in one running server; the
   before/after runs record the toggle's audit row as the switch point.
 
@@ -1080,7 +1087,7 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 | G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. (BT 2.5) | Yes | Proposed |
 | G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Proposed |
 | G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Proposed |
-| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Planned | Proposed |
+| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Yes | Proposed |
 
 ## Not applicable
 

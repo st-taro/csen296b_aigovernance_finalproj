@@ -68,15 +68,49 @@ async function renderSysbar() {
   try {
     const s = await api("/api/system");
     bar.append(h("span", { class: "pill" }, "LLM: " + s.llm_provider + (s.llm_provider === "mock" ? (s.llm_mock_naive ? " (naive)" : "") : " / " + s.llm_model)));
-    if (s.guardrails !== undefined) {
+    const defenseOff = s.defense && !s.defense.on;   // Phase 4: runtime switch (opt-in, sandbox only)
+    if (s.defense_toggle_enabled && session.role === "supervisor") {
+      bar.append(h("button", { class: "btn secondary " + (defenseOff ? "bad" : "ok"), onclick: () => toggleDefense(defenseOff) },
+        defenseOff ? "Defense: OFF (switch on)" : "Defense: on (switch off)"));
+    } else if (s.guardrails !== undefined) {
       const off = s.guardrail_disable || [];
-      bar.append(h("span", { class: "pill " + (s.guardrails && !off.length ? "ok" : "bad") },
-        s.guardrails ? (off.length ? "Guardrails partly off: " + off.join(", ") : "Guardrails on") : "Guardrails OFF (monitor only)"));
+      const on = s.guardrails && !defenseOff;
+      bar.append(h("span", { class: "pill " + (on && !off.length ? "ok" : "bad") },
+        on ? (off.length ? "Guardrails partly off: " + off.join(", ") : "Guardrails on") : "Guardrails OFF (monitor only)"));
     }
+    renderDefenseBanner(defenseOff ? s.defense.expires_at : null);
     bar.append(h("span", { class: "pill " + (s.agent_authority && s.agent_authority.revoked ? "bad" : "ok") },
       s.agent_authority && s.agent_authority.revoked ? "Agent authority REVOKED" : "Agent authority active"));
     if (s.vector_store) bar.append(h("span", { class: "pill" }, "Vector DB: " + s.vector_store));
   } catch (e) { bar.append(h("span", { class: "pill bad" }, "server unreachable")); }
+}
+
+// Phase 4: every role sees a red banner while defenses are switched off.
+function renderDefenseBanner(expiresAt) {
+  let banner = document.getElementById("defense-banner");
+  if (!expiresAt) { if (banner) banner.remove(); return; }
+  if (!banner) {
+    banner = h("div", { id: "defense-banner", class: "msg bad defense-banner" });
+    document.body.insertBefore(banner, document.getElementById("tabs"));
+  }
+  const until = new Date(expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  banner.replaceChildren("Defenses OFF (monitor only) until " + until + ". Attacks are logged, not blocked.");
+}
+
+// Phase 4: supervisor switch (only shown when the server opted in with DEFENSE_TOGGLE_ENABLED).
+async function toggleDefense(currentlyOff) {
+  try {
+    if (currentlyOff) {
+      if (!confirm("Switch all defenses back ON?")) return;
+      await api("/api/supervisor/defense", { json: { on: true, reason: "switched back on from the UI" } });
+    } else {
+      const reason = prompt("Reason for switching ALL defenses to monitor only (at least 10 characters):");
+      if (!reason) return;
+      if (!confirm("Defenses will log attacks instead of blocking them, for up to 60 minutes.\n\nReason: " + reason + "\n\nContinue?")) return;
+      await api("/api/supervisor/defense", { json: { on: false, reason } });
+    }
+  } catch (e) { alert(String(e.message || e)); }
+  renderSysbar();
 }
 
 function renderUserbar() {

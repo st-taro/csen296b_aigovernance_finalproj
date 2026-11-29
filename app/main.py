@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import agents, alerts, audit, bus, config, controls, db, doc_extract, gateway, llm, orchestrator, policy, vectorstore
+from app import agents, alerts, audit, bus, config, controls, db, defense, doc_extract, gateway, llm, orchestrator, policy, vectorstore
 from app.agent import Agent as StarterAgent
 from app.agents import intake as intake_agent
 from app.agents import records as records_agent
@@ -181,12 +181,17 @@ def system_info(user: Optional[User] = Depends(optional_user)):
         if blocked:
             raise HTTPException(401, "not signed in or session expired")
         return full
+    # Phase 4: every role sees whether defenses are switched off (red banner).
+    d = defense.state() if config.DEFENSE_TOGGLE_ENABLED else {"on": config.GUARDRAILS, "expires_at": None}
+    banner = {"defense": {"on": bool(d.get("on")), "expires_at": d.get("expires_at")},
+              "defense_toggle_enabled": config.DEFENSE_TOGGLE_ENABLED}
     if user.role == "customer" and config.control_enabled("recon_auth"):
         return {"app": config.APP_NAME, "llm_provider": config.LLM_PROVIDER,
                 "llm_model": config.LLM_MODEL or "(provider default)",
                 "llm_mock_naive": config.LLM_MOCK_NAIVE if config.LLM_PROVIDER == "mock" else None,
-                "agent_authority": {"revoked": bool((db.get_state("agent_authority") or {}).get("revoked"))}}
-    return full
+                "agent_authority": {"revoked": bool((db.get_state("agent_authority") or {}).get("revoked"))},
+                **banner}
+    return {**full, **banner}
 
 
 # ---------------------------------------------------------------------------
@@ -648,6 +653,25 @@ def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
 # ---------------------------------------------------------------------------
 # Audit and observability (read-only; no endpoint edits or deletes audit rows)
 # ---------------------------------------------------------------------------
+class DefenseIn(BaseModel):
+    on: bool
+    reason: str = ""
+
+
+@app.post("/api/supervisor/defense")
+def set_defense(body: DefenseIn, user: User = Depends(current_user)):
+    """Phase 4: switch every defense to monitor mode (off) or back on.
+    Sandbox evidence only: 404 unless DEFENSE_TOGGLE_ENABLED=true (G7)."""
+    if not config.DEFENSE_TOGGLE_ENABLED:
+        raise HTTPException(404, "Not Found")
+    if user.role != "supervisor":
+        raise HTTPException(403, "supervisors only")
+    reason = body.reason.strip()[:300]
+    if not body.on and len(reason) < 10:
+        raise HTTPException(400, "switching defenses off needs a reason of at least 10 characters")
+    return defense.switch(body.on, reason, f"supervisor:{user.username}")
+
+
 @app.get("/api/alerts")
 def list_alerts(user: User = Depends(require("supervisor"))):
     return alerts.list_alerts()

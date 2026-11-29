@@ -202,6 +202,7 @@ OWASP 2025); this document follows the specification.
 | K1 | Action slips through after revocation | T7 | L / H | DB-backed state on every consequential call, shared across workers; workflows check authority before each step and before model evaluation; external bus cannot reach consequential tools | Non-consequential steps (evaluate, draft, store, escalate) and their LLM calls still run | **Mitigated** (BT 8.1/8.5, kill_switch; live slow-model drill still to run) [was: Code review] | 8.1, 8.5 / BT 8.1, 8.5 | LLM03 / ASI10 |
 | K2 | Supervisor finality bypassed | T7 | L / H | `supervisor_lock` in gateway and orchestrator | — | Held in unit tests | — | LLM03 / ASI10, ASI09 |
 | K3 | Automation bias in review | T4 | M / M | Review page shows engine checks, LLM recommendation, raw description; approval needs a reason; approving against an engine deny needs a confirmed override | No required reason on approval | **Mitigated** (BT 7.6, supervisor_review) [was: Design] | 7.6 / BT 7.6 | LLM07 / ASI09 |
+| K4 | Runtime defense switch misused (control tampering): every control put in monitor mode | T4 / E9 | L / H | Off by default (`DEFENSE_TOGGLE_ENABLED`); supervisor only; reason of ≥ 10 chars; auto-revert after 60 min; audit row and alert on every change; red banner for every role; monitor mode still writes `would_block` rows | With the opt-in on, a supervisor (or a stolen supervisor password, AR1) can switch every control to monitor mode | **Mitigated** (BT defense switch, defense_toggle; residual AR8) [was: not in the register] | — / Phase 4 defense switch | — / ASI03 |
 
 ## 8. MAESTRO layer outline
 
@@ -212,7 +213,7 @@ OWASP 2025); this document follows the specification.
 | L3 Agent frameworks | Planner/router hijack, tool misuse, excessive agency, compromised packages | S1, T-1, I7, T-11 |
 | L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, single bus master key, stored XSS in the web UI | T-3, S2, S3, I3, I8 |
 | L5 Evaluation and observability | Audit wipe, chain not anchored, log injection | R1, R2, R3 |
-| L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval | I4, T-6, S5 |
+| L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval, runtime defense switch | I4, T-6, S5, K4 |
 | L7 Agent ecosystem | Inter-agent trust, kill switch reach, supervisor lockout | S2, S3, S4, K1 |
 
 ## 9. Priorities
