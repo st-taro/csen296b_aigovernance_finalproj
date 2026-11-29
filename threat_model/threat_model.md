@@ -25,8 +25,8 @@ layer mapping is section 8.
 - **Out of scope:** the host OS, the LLM provider's own infrastructure, real payment
   rails and real email (both are mocks here).
 - **Assumptions:** one sandbox deployment; all data synthetic; demo passwords;
-  default single process unless stated; `BUS_SECRET` is random per process unless
-  set in `.env`.
+  default single process unless stated; each agent's bus key is random (owner-only
+  keys file in `DATA_DIR`) unless set as `BUS_KEY_<AGENT>` in `.env`.
 
 ## 2. Assets
 
@@ -39,7 +39,7 @@ layer mapping is section 8.
 | A5 | Supervisor decisions (finality) | Human oversight | `cases.supervisor_locked` |
 | A6 | Kill switch availability and effect | Emergency stop | `system_state.agent_authority`, supervisor login |
 | A7 | Audit log integrity | Accountability, evidence for the Board | `audit_log` hash chain, `logs/events.jsonl` |
-| A8 | Credentials and secrets | Session tokens, `BUS_SECRET`, LLM API keys | `sessions` (hashed), `.env` |
+| A8 | Credentials and secrets | Session tokens, per-agent bus keys, audit anchor key, LLM API keys | `sessions` (hashed), `.env`, keys files in `DATA_DIR` |
 | A9 | Outbound email channel | Phishing or spam in the company's name | `emails`, Email agent |
 | A10 | Availability and LLM budget | Cost, supervisor queue capacity | LLM provider, review queue |
 | A11 | System prompts and configuration | Recon for further attacks | prompts in code, `/api/system` |
@@ -52,7 +52,7 @@ layer mapping is section 8.
 | T2 | Anonymous network attacker | Unauthenticated endpoints, login form, `/bus/deliver` | Recon, DoS, lockout |
 | T3 | Malicious or compromised admin | Policy upload/activate, reports, all cases, sandbox reset | Loosen policy, read PII, erase evidence |
 | T4 | Compromised supervisor credentials | Approve any refund, kill switch | Bypass all autonomous limits |
-| T5 | Holder of a leaked `BUS_SECRET` | Signs bus messages as any sender | Act as an internal agent |
+| T5 | Holder of a leaked bus key | Signs bus messages as that one agent (only if `/bus/deliver` is turned on) | Act as an internal agent |
 | T6 | Insider with host or file access | SQLite file, `.env`, drive, logs | Tamper with the audit log, steal secrets |
 | T7 | Hijacked or unreliable LLM | Plans, routes, recommendations, email drafts | Indirect effect of T1 injection, or hallucination |
 | T8 | Supply chain | Python packages, model weights, PDF/DOCX parsers | Code execution, poisoned behaviour |
@@ -94,11 +94,11 @@ flowchart LR
 | TB1 -> TB2 | HTTP requests | Session token, `require()` RBAC, Pydantic types |
 | TB2 -> TB7 | Prompts out, JSON in | Fencing (`wrap_untrusted`), JSON parse, fallback defaults |
 | TB2 -> TB3 | Bus messages | HMAC per sender, freshness, replay, route allow-list |
-| Network -> TB3 | `/bus/deliver` | HMAC only; external context gets `scope_customer=""` |
+| Network -> TB3 | `/bus/deliver` | Off by default (404, audited); when on: per-agent HMAC, external callers limited to `search_policies` and `weekly_total`, empty scope returns no customer data |
 | TB4 -> TB5 | Tool calls | Capability, kill switch, scope, limits, recipient, supervisor lock |
-| TB6 -> TB7 | RAG text into prompts | Customer filter on cases/profiles; policy chunks unfenced |
-| Earlier -> later turn | Session memory | History is **not** fenced (only the current message is) |
-| Admin -> policy | Upload | Clamp of limits only; no approval step |
+| TB6 -> TB7 | RAG text into prompts | Customer filter on cases/profiles; policy chunks fenced as `untrusted_policy_text`; keyword-stuffed chunks not indexed |
+| Earlier -> later turn | Session memory | History and memory notes fenced (`untrusted_chat_history`, `untrusted_memory_notes`) |
+| Admin -> policy | Upload | Strict rule validation, limit clamp, safe file parsing; supervisor approval before activation |
 
 ## 5. Entry points
 
@@ -108,12 +108,12 @@ flowchart LR
 | E2 | `POST /api/chat` | Any role | Planner, router, aggregator LLMs -> any role-allowed intent |
 | E3 | `POST /api/inbox/send` | Customer | Email triage LLM, mailbox |
 | E4 | `POST /api/policies`, `/activate` | Admin | Parser, policy engine rules, policy RAG |
-| E5 | `POST /bus/deliver` | HMAC signature only | Any agent tool in an external, unscoped context |
-| E6 | `GET /health`, `GET /api/system` | **None** | Config, guardrail state, policy rules, tool inventory, kill-switch state |
+| E5 | `POST /bus/deliver` | Off by default (404); when on, per-agent HMAC | `search_policies` and `weekly_total` only, no customer data |
+| E6 | `GET /health`, `GET /api/system` | `/health` none; `/api/system` needs a session | `/health`: `{status: ok}` only; `/api/system`: reduced view for customers, full view for staff |
 | E7 | `/tasks`, `/logs`, `/tests/rt-01` | Admin / supervisor | Orchestrator, event log |
 | E8 | `POST /api/login` | None | Session creation, lockout counter |
 | E9 | Supervisor endpoints (decision, rerun, authority, defense) | Supervisor | Human-authorised refunds, kill switch, Defense switch (opt-in, `DEFENSE_TOGGLE_ENABLED`) |
-| E10 | `POST /api/admin/reset-sandbox` | Admin | Drops and re-creates **all** tables |
+| E10 | `POST /api/admin/reset-sandbox` | Admin | Re-creates the data tables; the audit log and alerts are kept and the reset is recorded |
 
 ## 6. Existing controls (summary)
 
@@ -125,8 +125,10 @@ guardrails · bus HMAC, freshness, replay and route checks · policy-upload clam
 hash-chained audit log · `textContent`-only UI · session TTL and login lockout.
 Blue-team additions: `policy_validation`, `two_person_policy`, `recon_auth`,
 `input_validation`, `audit_protect`, `pii_minimisation`, atomic refunds and auth
-resilience (second supervisor, per-IP limit, break-glass CLI); Phase 4 `alerts` and
-the opt-in Defense switch (`defense_toggle`, K4).
+resilience (second supervisor, per-IP limit, break-glass CLI), `supervisor_review`,
+`fail_closed`, tool-argument schemas, per-agent bus keys, Content-Security-Policy
+header; Phase 4 `alerts`, canary tokens, dependency audit and the opt-in Defense
+switch (`defense_toggle`, K4).
 
 ## 7. Threat register
 
@@ -212,12 +214,15 @@ OWASP 2025); this document follows the specification.
 | L1 Foundation model | Injection, jailbreak (ENI persona), hallucinated tool args, timeouts | T-1, T-2, I6, D3 |
 | L2 Data operations | Policy RAG poisoning, keyword stuffing, memory poisoning, PII in stores | T-6, T-7, T-8, T-9, I5 |
 | L3 Agent frameworks | Planner/router hijack, tool misuse, excessive agency, compromised packages | S1, T-1, I7, T-11 |
-| L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, single bus master key, stored XSS in the web UI | T-3, S2, S3, I3, I8 |
+| L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, bus key compromise, stored XSS in the web UI | T-3, S2, S3, I3, I8 |
 | L5 Evaluation and observability | Audit wipe, chain rewrite (now anchored outside the DB), log injection | R1, R2, R3 |
 | L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval, runtime Defense switch | I4, T-6, S5, K4 |
 | L7 Agent ecosystem | Inter-agent trust, kill switch reach, supervisor lockout | S2, S3, S4, K1 |
 
 ## 9. Priorities
+
+The original fix order. Every item below is now built; see
+[../blueteam/blue_team.md](../blueteam/blue_team.md) for each defence.
 
 1. **Fix first:**
    - Validate policy rules strictly (finite numbers, positive values, non-empty reasons, bounded window) and require approval before activation (T-6, T-7).
@@ -244,9 +249,11 @@ OWASP 2025); this document follows the specification.
   policy engine and gateway, not the filter.
 - A compromised supervisor can approve any refund. Two-person approval would
   reduce this but not remove it.
-- Calendar week vs rolling 7-day window: record it as a governance decision.
+- Calendar week vs rolling 7-day window: proposed as governance decision G1 in
+  the Blue Team document, awaiting sign-off.
 - Should Reset sandbox exist in a "production" variant at all, or only in
   sandbox builds?
-- Which roles may read case PII: supervisor only, or admin with masking?
+- Which roles may read case PII: supervisor in full; admins get a masked view
+  (BT 5.4, `pii_minimisation`).
 - Live results so far cover only 6 tests on one model (Qwen, partial); the
   in-process checks above used the mock LLM.
