@@ -22,6 +22,9 @@ def set_authority(revoked: bool, reason: str) -> dict:
         reason=("REVOKED agent authority" if revoked else "RESTORED agent authority")
         + (f": {reason}" if reason else ""),
     )
+    from app import alerts      # Phase 4: a break-glass change is the most urgent kind to see
+    alerts.raise_alert("kill_switch", ("agent authority REVOKED" if revoked else "agent authority RESTORED")
+                       + f" by {actor} (host break-glass)" + (f": {reason[:200]}" if reason else ""), did, actor)
     return {**state, "decision_id": did}
 
 

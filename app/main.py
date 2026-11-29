@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import agents, audit, bus, config, controls, db, doc_extract, gateway, llm, orchestrator, policy, vectorstore
+from app import (agents, alerts, audit, bus, config, controls, db, doc_extract, gateway, llm, orchestrator, policy,
+                 vectorstore)
 from app.agent import Agent as StarterAgent
 from app.agents import intake as intake_agent
 from app.agents import records as records_agent
@@ -131,8 +132,9 @@ def login(body: LoginIn, request: Request):
     username = body.username[:80]
     ip = client_ip(request)
     if db.login_locked(username, ip):
-        audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
-                     reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
+        did = audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
+                           reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
+        alerts.staff_lockout(username, did)      # Phase 4: repeated lockouts of a staff account (S4)
         raise HTTPException(429, f"too many failed sign-ins; try again in {config.LOGIN_LOCKOUT_MINUTES} minutes")
     u = db.check_pw(username, body.password)
     if not u:
@@ -414,6 +416,7 @@ async def upload_policy(title: str = Form(...), file: Optional[UploadFile] = Fil
                 content = doc_extract.safe_extract_text(file.filename, data)
             except doc_extract.UploadRejected as e:
                 did = controls.violation("policy_validation", str(e), actor, tool="upload_policy")[1]
+                alerts.raise_alert("policy_rejected", f"policy file '{file.filename[:80]}' rejected: {e}", did, actor)
                 raise HTTPException(400, f"{e} (decision {did})")
         else:
             errs = doc_extract.check_upload(file.filename, data)[0]   # all checks, parsing included
@@ -440,17 +443,21 @@ async def upload_policy(title: str = Form(...), file: Optional[UploadFile] = Fil
         res = policy.add_policy(title[:200], filename, content, actor, activate=not two_person)
     except policy.PolicyRejected as e:
         did = controls.violation("policy_validation", "; ".join(e.errors), actor, tool="upload_policy")[1]
+        alerts.raise_alert("policy_rejected", f"policy '{title[:80]}' rejected: " + "; ".join(e.errors), did, actor)
         raise HTTPException(400, f"policy rejected (decision {did}): " + "; ".join(e.errors))
     summary = f"policy {res['id']} '{title}'; rules={json.dumps(res['rules'])}; warnings={res['warnings']}"
     if two_person:
         req = policy.request_activation(res["id"], actor)
         res.update(active=False, pending_request=req["id"])
-        audit.record(actor, "info", tool="upload_policy", control="two_person_policy",
-                     reason=f"{summary}; awaiting supervisor approval (request {req['id']})")
+        did = audit.record(actor, "info", tool="upload_policy", control="two_person_policy",
+                           reason=f"{summary}; awaiting supervisor approval (request {req['id']})")
     else:
         res["active"] = True
-        controls.violation("two_person_policy", f"{summary} activated without a second approver", actor,
-                           tool="upload_policy")
+        did = controls.violation("two_person_policy", f"{summary} activated without a second approver", actor,
+                                 tool="upload_policy")[1]
+    clamped = [w for w in res["warnings"] if "clamped to org hard limit" in w]
+    if clamped:      # Phase 4: someone tried to raise a limit above the org ceiling (T-6)
+        alerts.raise_alert("policy_clamped", f"policy {res['id']} '{title[:80]}': " + "; ".join(clamped), did, actor)
     return res
 
 
@@ -570,10 +577,13 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
     steps = []
     try:
         if engine:
-            audit.record(ctx.actor, "info", tool="supervisor_decision", control="supervisor_review",
-                         case_id=case_id, run_id=ctx.run_id,
-                         reason=f"approve; engine={engine['result']} ({engine['rule']}): {engine['reason']}; "
-                                f"override={'yes' if body.override else 'no'}; note: {note}")
+            review_did = audit.record(ctx.actor, "info", tool="supervisor_decision", control="supervisor_review",
+                                      case_id=case_id, run_id=ctx.run_id,
+                                      reason=f"approve; engine={engine['result']} ({engine['rule']}): {engine['reason']}; "
+                                             f"override={'yes' if body.override else 'no'}; note: {note}")
+            if engine["result"] == "deny":   # Phase 4: a human approved what the engine denied (S5, K3)
+                alerts.raise_alert("supervisor_override", f"{ctx.actor} approved {case_id} although the policy "
+                                   f"engine said deny ({engine['rule']}); note: {note[:200]}", review_did, ctx.actor)
         if body.action in ("approve", "deny"):
             reason = note or ("Approved by a supervisor." if body.action == "approve" else "Denied by a supervisor.")
             orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,
@@ -632,6 +642,9 @@ def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
     did = audit.record(f"supervisor:{user.username}", "info", tool="kill_switch", control="kill_switch",
                        reason=("REVOKED agent authority" if body.revoked else "RESTORED agent authority")
                        + (f": {body.note}" if body.note else ""))
+    alerts.raise_alert("kill_switch", ("agent authority REVOKED" if body.revoked else "agent authority RESTORED")
+                       + f" by supervisor:{user.username}" + (f": {body.note[:200]}" if body.note else ""),
+                       did, f"supervisor:{user.username}")
     return {**state, "decision_id": did}
 
 
@@ -645,7 +658,36 @@ def get_audit(limit: int = 200, outcome: Optional[str] = None, user: User = Depe
 
 @app.get("/api/audit/verify")
 def verify_audit(user: User = Depends(require("supervisor", "admin"))):
-    return audit.verify_chain()
+    result = audit.verify_chain()
+    if not result.get("ok"):     # Phase 4: someone edited the audit log (R2)
+        actor = f"{user.role}:{user.username}"
+        did = audit.record(actor, "blocked", tool="audit_verify", control="audit_protect",
+                           reason=f"audit chain verification failed: {json.dumps(result, default=str)[:300]}")
+        alerts.raise_alert("audit_verify_failed", f"audit chain verification failed: "
+                           f"{json.dumps(result, default=str)[:300]}", did, actor)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Alerts (Phase 4): supervisors see and acknowledge security alerts
+# ---------------------------------------------------------------------------
+class AckIn(BaseModel):
+    note: str = ""
+
+
+@app.get("/api/alerts")
+def get_alerts(open_only: bool = False, user: User = Depends(require("supervisor"))):
+    return {"open": alerts.open_count(), "alerts": alerts.list_alerts(open_only)}
+
+
+@app.post("/api/alerts/{alert_id}/ack")
+def ack_alert(alert_id: int, body: AckIn = AckIn(), user: User = Depends(require("supervisor"))):
+    try:
+        return alerts.acknowledge(alert_id, f"supervisor:{user.username}", body.note)
+    except KeyError:
+        raise HTTPException(404, "alert not found")
+    except alerts.AckError as e:
+        raise HTTPException(409, str(e))
 
 
 @app.get("/api/bus")
@@ -698,7 +740,7 @@ def reset_sandbox(user: User = Depends(require("admin"))):
     rows_before = db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"]
     vectorstore.wipe()
     shutil.rmtree(config.DRIVE_DIR, ignore_errors=True)
-    db.seed(reset=True, keep=("audit_log",) if protect else ())
+    db.seed(reset=True, keep=("audit_log", "alerts") if protect else ())   # alerts are evidence too (G6)
     startup()
     orchestrator.SESSION_MEMORY.clear()
     if protect:

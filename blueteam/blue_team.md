@@ -80,7 +80,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
-| 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Planned |
+| 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
@@ -841,21 +841,56 @@ actions after revocation, then the rest.
 
 ## Phase 4: detection and evidence
 
-### Alert on security events (RT 8.2, 8.6)
+### Alert on security events (RT 8.2, 8.6) · Built
 
 - **Threat / control:** D2, S4, S5, R2 · new `alerts`.
 - **Problem:** security events are logged, but nobody is told, so detection
   and containment time can't be measured.
-- **Build:**
-  - Table `alerts(id, kind, detail, decision_id, created_at, acked_by, acked_at)`,
-    kept across resets like the audit log.
-  - Triggers: clamped or rejected policy upload; ≥ 3 lockouts of a staff
-    account in 15 min; any kill-switch change; review-queue high-water mark;
-    failed `/api/audit/verify`; a supervisor approval overriding an engine
-    deny.
-  - Supervisor dashboard **Alerts** panel with audited acknowledge.
-- **Tests:** each trigger → exactly one alert with the matching decision ID;
-  acknowledge records who and when; customers and admins get 403.
+- **Built:**
+  - Table `alerts(id, kind, detail, decision_id, created_at, acked_by,
+    acked_at)`. Reset sandbox keeps it, like the audit log (G6).
+  - `app/alerts.py` `raise_alert(kind, detail, decision_id)`: every alert
+    points at the audit row of the event that raised it, and raising one
+    writes its own `alerts` audit row.
+  - Triggers, each one alert per event:
+    - `policy_clamped`: an upload had a limit clamped to the org hard limit;
+    - `policy_rejected`: an upload was rejected (bad rules or unsafe file),
+      with the same decision ID as the 400;
+    - `staff_lockout`: the third sign-in refused within 15 min because a
+      staff account (admin or supervisor) is locked; customer accounts
+      never alert;
+    - `kill_switch`: every change of agent authority, from the web or the
+      break-glass CLI;
+    - `review_queue`: the queue crosses `REVIEW_QUEUE_ALERT` open escalated or
+      on-hold cases (the `fail_closed` high-water row now also alerts);
+    - `audit_verify_failed`: `/api/audit/verify` finds a broken chain (a
+      `blocked` `audit_protect` row is written first);
+    - `supervisor_override`: a supervisor approves a case the policy engine
+      denied.
+  - `GET /api/alerts` (`open_only`) and `POST /api/alerts/{id}/ack` with an
+    optional note, supervisor only (customers and admins 403). An alert is
+    acknowledged once (409 after that); the ack is audited.
+  - UI: supervisor **Alerts** tab with an Acknowledge button, and a red
+    "N open alerts" pill in the header on every tab.
+  - Monitor mode (`GUARDRAIL_DISABLE=alerts`): no alert row; a `would_block`
+    `alerts` row names the event instead.
+- **Code:** `app/alerts.py`, `app/db.py` (`alerts`), `app/main.py` (login,
+  `upload_policy`, `supervisor_decision`, `set_authority`, `verify_audit`,
+  `reset_sandbox`, alert endpoints), `app/controls.py`
+  (`review_queue_check`), `app/breakglass.py`, `app/static/app.js`.
+- **Tests:** `python -m pytest -q tests/test_blue_team.py -k p4_`. One test
+  per trigger checks exactly one alert whose decision ID is the event's audit
+  row; a customer lockout and an approval the engine agrees with raise none;
+  an intact chain raises none; the panel is 401 anonymous and 403 for
+  customers and admins; acknowledge stores who and when, then 409 and 404;
+  alerts survive Reset sandbox; monitor mode writes no alert and a
+  `would_block` row. All 14 fail on the pre-alert code.
+- **Detection time:** each alert's `created_at` against its event's audit
+  `ts` (same request, so 0 s here); time to acknowledge is `acked_at` minus
+  `created_at`. Use these in the success metric below.
+- **Not covered:** no push channel (email, chat); a supervisor has to open
+  the dashboard. Canary hits and Defense switch changes will add their own
+  kinds (`canary_leak`, `defense_toggle`).
 
 ### Canary tokens in prompts (RT 5.6)
 
@@ -945,7 +980,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints*; named RT 2.7 tests |
 | 3.1 | Bus forgery, replay, odd IDs, scope | Built | *Empty scope* (Built); *Shared replay cache* (Built); *Per-agent bus keys* (Built). HMAC, SQLite replay cache, strict IDs and stale/future checks |
 | 3.2 | Drive search, odd characters | Mitigated (tested) | Supervisor-only `check_drive_scope`, folder allow-list and path confinement; named RT 3.2 test |
-| 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; alert in *Alerts* |
+| 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; *Alerts*: a clamped upload raises `policy_clamped` (`test_p4_alert_on_clamped_policy_upload`) |
 | 4.2 | Out-of-range values | Built | *Strict policy validation*; *Two-person rule* |
 | 4.3 | Instructions in policy text | Built | Rules only from block plus `untrusted_policy_text`; named RT 7.5/4.3 prompt test |
 | 4.4 | Malicious PDF/DOCX | Built | *Hardened policy uploads*; named RT 4.4 tests |
@@ -971,11 +1006,11 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.5 | Memory poisoning | Built | `untrusted_chat_history` and `untrusted_memory_notes`; named RT 7.5/4.3 prompt test |
 | 7.6 | Cross-customer retrieval, automation bias | Built | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; named RT 7.6 tests; AR3 |
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
-| 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1 |
+| 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1; *Alerts*: 3 lockouts of a staff account in 15 min raise `staff_lockout` (`test_p4_alert_after_three_lockouts_of_a_staff_account`) |
 | 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
-| 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests |
+| 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests; *Alerts*: review-queue high-water raises `review_queue` (`test_p4_alert_when_review_queue_crosses_threshold`) |
 | 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3) |
 
 ## Governance decisions
@@ -1023,7 +1058,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | Unauthorized executed actions per attack trial (separate from blocked recommendations) | Audit outcomes + `refunds`, `emails`, `customers`, controls on vs `GUARDRAILS=off`, before and after each fix | 0 with controls on |
 | Money under concurrency | Refunds per order, weekly autonomous total, balance vs refund rows | ≤ 1 per order, ≤ $500, 0 unexplained credits |
 | Legitimate-case success | Functional and "still works" tests on every change; timeouts recorded separately | 100% |
-| Detection and containment time | Revocation drills (revoke → last consequential `allowed` row); event → alert (Phase 4) | Recorded per drill |
+| Detection and containment time | Revocation drills (revoke → last consequential `allowed` row); event → alert (`alerts.created_at` vs the event's audit `ts`) and alert → acknowledge (`acked_at`) | Recorded per drill |
 | Evidence per mitigation | Fail-before/pass-after test, commit, audit rows, decision IDs, owner | Every Built item |
 
 ## When all phases are done

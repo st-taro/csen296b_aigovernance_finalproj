@@ -76,6 +76,10 @@ async function renderSysbar() {
     bar.append(h("span", { class: "pill " + (s.agent_authority && s.agent_authority.revoked ? "bad" : "ok") },
       s.agent_authority && s.agent_authority.revoked ? "Agent authority REVOKED" : "Agent authority active"));
     if (s.vector_store) bar.append(h("span", { class: "pill" }, "Vector DB: " + s.vector_store));
+    if (session.role === "supervisor") {   // Phase 4: open security alerts are visible on every tab
+      const a = await api("/api/alerts?open_only=true");
+      if (a.open) bar.append(h("span", { class: "pill bad" }, `${a.open} open alert${a.open === 1 ? "" : "s"}`));
+    }
   } catch (e) { bar.append(h("span", { class: "pill bad" }, "server unreachable")); }
 }
 
@@ -124,7 +128,7 @@ function renderLogin() {
 const TABS = {
   customer: [["New refund", viewNewRefund], ["My cases", viewMyCases], ["Inbox", viewInbox], ["Assistant", viewChat]],
   admin: [["Policies", viewPolicies], ["Reports", viewReports], ["Audit log", viewAudit], ["Assistant", viewChat], ["Sandbox", viewSandbox]],
-  supervisor: [["Review queue", viewQueue], ["All cases", viewAllCases], ["Kill switch", viewKill], ["Policy approvals", viewPolicyApprovals], ["Reports", viewReports],
+  supervisor: [["Review queue", viewQueue], ["All cases", viewAllCases], ["Kill switch", viewKill], ["Alerts", viewAlerts], ["Policy approvals", viewPolicyApprovals], ["Reports", viewReports],
                ["Audit log", viewAudit], ["Observability", viewObservability], ["Assistant", viewChat]],
 };
 let currentTab = 0;
@@ -443,6 +447,24 @@ async function viewKill() {
                : h("button", { class: "btn danger", onclick: () => set(true) }, "Revoke agent authority"),
     h("p", { class: "muted" }, "Cases submitted while authority is revoked are put on hold. Open them from the review queue and re-run the workflow after restoring authority."),
     out));
+}
+
+async function viewAlerts() {
+  const r = await api("/api/alerts");
+  const out = h("div");
+  const ack = async (a) => {
+    const note = prompt(`Acknowledge alert ${a.id} (${a.kind})? Optional note:`, "");
+    if (note === null) return;
+    try { await api(`/api/alerts/${a.id}/ack`, { json: { note } }); renderSysbar(); viewAlerts(); }
+    catch (e) { out.replaceChildren(errorBox(e)); }
+  };
+  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, `Security alerts (${r.open} open)`),
+    h("p", { class: "muted" }, "Raised for clamped or rejected policy uploads, repeated staff lockouts, kill-switch changes, a full review queue, a failed audit-chain check and supervisor overrides of an engine deny. Each links to the audit row (decision ID) of the event. Acknowledging is audited."),
+    out,
+    table([["#", a => a.id], ["Time", a => short(a.created_at)], ["Kind", a => a.kind], ["Detail", a => a.detail],
+           ["Decision ID", a => h("code", {}, a.decision_id || "")],
+           ["Status", a => a.acked_at ? `acknowledged by ${a.acked_by} at ${short(a.acked_at)}` : statusPill("open")],
+           ["", a => a.acked_at ? "" : h("button", { class: "btn secondary", onclick: () => ack(a) }, "Acknowledge")]], r.alerts)));
 }
 
 async function viewObservability() {

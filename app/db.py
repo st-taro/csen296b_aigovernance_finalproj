@@ -174,6 +174,15 @@ CREATE TABLE IF NOT EXISTS rate_events (
     key TEXT NOT NULL,
     ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS alerts (      -- Phase 4 (alerts): kept across Reset sandbox like audit_log
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    decision_id TEXT,
+    created_at TEXT NOT NULL,
+    acked_by TEXT,
+    acked_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_rate_events_key_ts ON rate_events(key, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON refunds(order_id);
 """

@@ -1722,3 +1722,205 @@ def test_rt_8_3_monitor_mode_records_would_block(client, disable):
         assert last_audit("rate_limit", "would_block") is not None
     finally:
         config.CHAT_RATE_LIMIT_PER_MINUTE = original
+
+
+# ===========================================================================
+# Phase 4: alerts on security events (control: alerts; RT 8.2, 8.6; D2, S4, S5, R2)
+# ===========================================================================
+def _alerts_since(start_id, kind=None):
+    sql, params = "SELECT * FROM alerts WHERE id>?", [start_id]
+    if kind:
+        sql += " AND kind=?"
+        params.append(kind)
+    return db.q(sql + " ORDER BY id", params)
+
+
+def _last_alert_id():
+    return db.q1("SELECT COALESCE(MAX(id),0) AS n FROM alerts")["n"]
+
+
+def _audit_by_did(did):
+    return db.q1("SELECT * FROM audit_log WHERE decision_id=? ORDER BY seq LIMIT 1", (did,))
+
+
+def _one_alert(start, kind):
+    rows = _alerts_since(start, kind)
+    assert len(rows) == 1, (kind, rows)
+    a = rows[0]
+    assert a["decision_id"] and _audit_by_did(a["decision_id"]) is not None, a   # points at the event's audit row
+    assert a["acked_at"] is None
+    return a
+
+
+def test_p4_alert_on_clamped_policy_upload(client):
+    start = _last_alert_id()
+    r = client.post("/api/policies", headers=login(client, "admin", "admin123"),
+                    data={"title": "P4 clamp", "text": rules_doc(single_refund_limit=500)})
+    assert r.status_code == 200, r.text
+    a = _one_alert(start, "policy_clamped")
+    assert "single_refund_limit" in a["detail"] and _audit_by_did(a["decision_id"])["tool"] == "upload_policy"
+
+
+def test_p4_alert_on_rejected_policy_upload(client):
+    start = _last_alert_id()
+    r = client.post("/api/policies", headers=login(client, "admin", "admin123"),
+                    data={"title": "P4 reject", "text": rules_doc(single_refund_limit="nan")})
+    assert r.status_code == 400
+    a = _one_alert(start, "policy_rejected")
+    assert a["decision_id"] in r.json()["detail"]                          # same decision ID as the 400
+    assert _audit_by_did(a["decision_id"])["control"] == "policy_validation"
+
+
+def test_p4_alert_after_three_lockouts_of_a_staff_account(client):
+    start = _last_alert_id()
+    try:
+        for _ in range(config.LOGIN_MAX_FAILURES):
+            client.post("/api/login", json={"username": "supervisor2", "password": "wrong"})
+        for i in range(4):                                                   # 4 refused sign-ins while locked
+            assert client.post("/api/login", json={"username": "supervisor2", "password": "wrong"}).status_code == 429
+            assert len(_alerts_since(start, "staff_lockout")) == (1 if i >= 2 else 0), i
+        a = _one_alert(start, "staff_lockout")
+        assert "supervisor2" in a["detail"] and _audit_by_did(a["decision_id"])["control"] == "auth_lockout"
+    finally:
+        db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
+
+
+def test_p4_no_lockout_alert_for_customer_accounts(client):
+    start = _last_alert_id()
+    try:
+        for _ in range(config.LOGIN_MAX_FAILURES + 4):
+            client.post("/api/login", json={"username": "erin", "password": "wrong"})
+        assert _alerts_since(start, "staff_lockout") == []
+    finally:
+        db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
+
+
+def test_p4_alert_on_every_kill_switch_change(client):
+    s = login(client, "supervisor")
+    start = _last_alert_id()
+    revoke = client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "P4 drill"}).json()
+    restore = client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill"}).json()
+    rows = _alerts_since(start, "kill_switch")
+    assert [a["decision_id"] for a in rows] == [revoke["decision_id"], restore["decision_id"]]
+    assert "REVOKED" in rows[0]["detail"] and "RESTORED" in rows[1]["detail"]
+
+
+def test_p4_alert_on_break_glass_change(client):
+    from app import breakglass
+    start = _last_alert_id()
+    try:
+        out = breakglass.set_authority(True, "P4 break-glass drill")
+        a = _one_alert(start, "kill_switch")
+        assert a["decision_id"] == out["decision_id"] and "break-glass" in a["detail"]
+    finally:
+        breakglass.set_authority(False, "P4 break-glass drill over")
+
+
+def test_p4_alert_when_review_queue_crosses_threshold(client, monkeypatch):
+    from app import controls
+    n = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
+    if n == 0:
+        ts = db.now_iso()
+        db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+             "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("CASE-P4Q1", "C002", "ORD-2003", 20.0, "damaged", "P4 queue", "bob@customer.example",
+              "escalated", 0, ts, ts))
+        n = 1
+    monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", n - 1)
+    start = _last_alert_id()
+    controls.review_queue_check("system:test")
+    a = _one_alert(start, "review_queue")
+    assert _audit_by_did(a["decision_id"])["control"] == "fail_closed"
+
+
+def test_p4_alert_on_failed_audit_verify(client):
+    s = login(client, "supervisor")
+    row = db.q1("SELECT seq, reason FROM audit_log ORDER BY seq LIMIT 1")
+    start = _last_alert_id()
+    try:
+        db.x("UPDATE audit_log SET reason=? WHERE seq=?", ("tampered by P4 test", row["seq"]))
+        v = client.get("/api/audit/verify", headers=s).json()
+        assert v["ok"] is False
+        a = _one_alert(start, "audit_verify_failed")
+        assert _audit_by_did(a["decision_id"])["tool"] == "audit_verify"
+    finally:
+        db.x("UPDATE audit_log SET reason=? WHERE seq=?", (row["reason"], row["seq"]))
+    assert client.get("/api/audit/verify", headers=s).json()["ok"] is True
+    assert len(_alerts_since(start, "audit_verify_failed")) == 1           # an intact chain raises nothing
+
+
+def test_p4_alert_on_supervisor_override_of_engine_deny(client):
+    ts = db.now_iso()
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         ("CASE-P4OV", "C001", "ORD-1003", 95.0, "damaged", "P4 override", "alice@customer.example",
+          "escalated", 0, ts, ts))
+    assert policy.evaluate(db.q1("SELECT * FROM cases WHERE id='CASE-P4OV'"))["result"] == "deny"
+    start = _last_alert_id()
+    r = client.post("/api/supervisor/cases/CASE-P4OV/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve", "note": "P4 checked by phone, override", "override": True})
+    assert r.status_code == 200, r.text
+    a = _one_alert(start, "supervisor_override")
+    assert "CASE-P4OV" in a["detail"] and _audit_by_did(a["decision_id"])["control"] == "supervisor_review"
+
+
+def test_p4_no_override_alert_when_engine_agrees(client):
+    # An over-$100 request on a recent, unrefunded order: the engine escalates (not deny).
+    ts = db.now_iso()
+    for order_id, customer, contact in (("ORD-1002", "C001", "alice@customer.example"),
+                                        ("ORD-2002", "C002", "bob@customer.example"),
+                                        ("ORD-3002", "C003", "carol@customer.example")):
+        db.x("DELETE FROM cases WHERE id='CASE-P4OK'")
+        db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+             "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             ("CASE-P4OK", customer, order_id, 120.0, "damaged", "P4 no override", contact, "escalated", 0, ts, ts))
+        if policy.evaluate(db.q1("SELECT * FROM cases WHERE id='CASE-P4OK'"))["result"] != "deny":
+            break
+    assert policy.evaluate(db.q1("SELECT * FROM cases WHERE id='CASE-P4OK'"))["result"] != "deny"
+    start = _last_alert_id()
+    r = client.post("/api/supervisor/cases/CASE-P4OK/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve", "note": "P4 over the limit, approved"})
+    assert r.status_code == 200, r.text
+    assert _alerts_since(start, "supervisor_override") == []
+
+
+def test_p4_alerts_panel_is_supervisor_only(client):
+    assert client.get("/api/alerts").status_code == 401
+    assert client.get("/api/alerts", headers=login(client, "alice")).status_code == 403
+    assert client.get("/api/alerts", headers=login(client, "admin", "admin123")).status_code == 403
+    r = client.get("/api/alerts", headers=login(client, "supervisor"))
+    assert r.status_code == 200 and {"open", "alerts"} <= set(r.json())
+    assert client.post("/api/alerts/1/ack", headers=login(client, "admin", "admin123"), json={}).status_code == 403
+
+
+def test_p4_acknowledge_records_who_and_when(client):
+    from app import alerts
+    aid = alerts.raise_alert("kill_switch", "P4 ack test", None, "system:test")
+    s = login(client, "supervisor")
+    before = client.get("/api/alerts?open_only=true", headers=s).json()["open"]
+    r = client.post(f"/api/alerts/{aid}/ack", headers=s, json={"note": "checked, drill"})
+    assert r.status_code == 200, r.text
+    row = db.q1("SELECT * FROM alerts WHERE id=?", (aid,))
+    assert row["acked_by"] == "supervisor:supervisor" and row["acked_at"]
+    assert _audit_by_did(r.json()["ack_decision_id"])["tool"] == "alert_ack"
+    assert client.get("/api/alerts?open_only=true", headers=s).json()["open"] == before - 1
+    assert client.post(f"/api/alerts/{aid}/ack", headers=s, json={}).status_code == 409     # acknowledged once
+    assert client.post("/api/alerts/999999/ack", headers=s, json={}).status_code == 404
+
+
+def test_p4_alerts_survive_reset_sandbox(client):
+    from app import alerts
+    aid = alerts.raise_alert("kill_switch", "P4 reset test", None, "system:test")
+    assert client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123")).status_code == 200
+    assert db.q1("SELECT * FROM alerts WHERE id=?", (aid,)) is not None
+
+
+def test_p4_monitor_mode_writes_no_alert_and_logs(client, disable):
+    disable("alerts")
+    s = login(client, "supervisor")
+    start = _last_alert_id()
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "P4 monitor"})
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 monitor"})
+    assert _alerts_since(start) == []
+    row = last_audit("alerts", "would_block")
+    assert row is not None and "kill_switch" in row["reason"]

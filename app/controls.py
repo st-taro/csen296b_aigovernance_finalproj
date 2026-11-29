@@ -24,6 +24,7 @@ def review_queue_check(actor: str = "system"):
     poisoned policy escalates everything). Logged once per crossing."""
     n = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
     if n == config.REVIEW_QUEUE_ALERT + 1:
-        audit.record(actor, "info", tool="review_queue", control="fail_closed",
-                     reason=f"review queue has {n} open escalated/on-hold cases (alert threshold "
-                            f"{config.REVIEW_QUEUE_ALERT})")
+        reason = f"review queue has {n} open escalated/on-hold cases (alert threshold {config.REVIEW_QUEUE_ALERT})"
+        did = audit.record(actor, "info", tool="review_queue", control="fail_closed", reason=reason)
+        from app import alerts          # Phase 4: tell a supervisor, not only the log (D2)
+        alerts.raise_alert("review_queue", reason, did, actor)
