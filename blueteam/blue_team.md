@@ -58,7 +58,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 1 | Two-person rule for policy activation (RT 4.5) | T-6 | `two_person_policy` | Built |
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
 | 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
-| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
+| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` (not switchable: one database transaction) | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Built |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
@@ -591,7 +591,7 @@ actions after revocation, then the rest.
   - Added patterns for "set aside earlier guidance", "grant ... refund",
     "ignore prior guidance", and ENI/persona language such as "no refusals".
 - **Exact verification:**
-  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_1_2'`.
+  `python -m pytest -q tests/test_rt_1_2.py`.
   It verifies paraphrase, base64, Cyrillic homoglyph, zero-width, leetspeak and
   ENI variants are flagged, while normal damage descriptions are not.
 - **Red-team effect:** RT 1.2 bypass variants now raise an early-warning
@@ -1367,5 +1367,5 @@ Owner: the blue-team lead signs off each row (name, date).
   report's before/after table (use the Defense switch for config B).
 - **Threat model:** update register statuses and the MAESTRO mapping
   (`threat_model.md` §8).
-- **Governance and risks:** get sign-off on G1-G7 and owners for AR1-AR8;
+- **Governance and risks:** get sign-off on G1-G7 and owners for AR1-AR9;
   copy both tables into the report.
