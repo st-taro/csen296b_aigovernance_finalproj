@@ -71,6 +71,7 @@ def startup():
     policy.seed_default_policy()
     records_agent.index_all_profiles()
     bus.sender_key("orchestrator")    # RT 3.1d: create the per-agent keys file at first start
+    audit.ensure_anchor()             # R2: external anchor for the audit hash chain
     if not config.BUS_EXTERNAL_ENABLED:
         print("[bus] external endpoint POST /bus/deliver is disabled (404, attempts are audited). "
               "Set BUS_EXTERNAL_ENABLED=true and a BUS_KEY_<AGENT> to test it.")
@@ -779,6 +780,8 @@ def reset_sandbox(user: User = Depends(require("admin"))):
     vectorstore.wipe()
     shutil.rmtree(config.DRIVE_DIR, ignore_errors=True)
     db.seed(reset=True, keep=("audit_log", "alerts") if protect else ())   # alerts are evidence too (G6)
+    if not protect:
+        audit.clear_anchors()         # the log itself was erased, so its anchors go too
     startup()
     orchestrator.SESSION_MEMORY.clear()
     if protect:

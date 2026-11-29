@@ -74,9 +74,9 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
-| 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
+| 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Built |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
-| 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
+| 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
@@ -689,15 +689,51 @@ actions after revocation, then the rest.
   refunded and audited with `engine=escalate`; deny/return need no note;
   monitor mode approves and logs `would_block`.
 
-### Anchor the audit chain outside the database (R2, RT 8.4)
+### Anchor the audit chain outside the database (R2, RT 8.4) · Built
 
-- **Threat / control:** R2 · `audit_protect`.
-- **Build:** every 50 rows and on each verify, append `{seq, hash, ts}` to
-  `logs/audit_anchor.jsonl`, HMAC-signed with `AUDIT_ANCHOR_KEY`.
-  `verify_chain` checks each anchored `seq` still has its hash, which catches
-  a recomputed chain unless the attacker holds the key (AR7).
-- **Tests:** edit a row and recompute the chain in SQLite → `verify` reports
-  the break at the first anchored row.
+- **Threat / control:** R2 · `audit_protect` (extended).
+- **Problem:** the hash chain lives only in `app.db`. Anyone who can write the
+  file can edit a row and recompute every later hash, and `/api/audit/verify`
+  still says the chain is intact. Deleting the newest rows also leaves a valid
+  chain.
+- **Built:**
+  - Every `AUDIT_ANCHOR_EVERY` (50) rows, and on each verify, the head
+    `{seq, hash, ts}` is appended to `audit_anchor.jsonl`, HMAC-SHA256 signed
+    with `AUDIT_ANCHOR_KEY` or, if unset, a random key in an owner-only (`0600`)
+    `audit_anchor.key` created at first start. One line per `write()` with
+    `O_APPEND`, so worker processes can share the file.
+  - `verify_chain` checks the chain as before, then every anchor: signature,
+    the anchored row still exists, and still has the anchored hash. The
+    earliest mismatch is returned as `broken_at_seq` with a `reason`, and a
+    `blocked` audit row is written. A missing anchor file is reported too.
+  - Start-up creates the anchor file. If it was missing while the log has rows
+    (first start after this change, or someone deleted it), it anchors the
+    current head and writes an `info` row saying so, inside the chain itself.
+  - A monitor-mode reset (`audit_protect` off) erases the log, so it also
+    empties the anchor file; switching the control back on then verifies.
+  - Monitor mode: no anchors written or checked (old behaviour); a mismatch
+    that would have been reported writes `would_block`.
+  - UI: **Verify chain** shows the reason and the number of matching anchors.
+- **Deviation from the earlier plan:** the anchor file sits in `DATA_DIR`
+  (next to the database it anchors), not in `logs/`. `logs/` is shared by every
+  server started from the repo, so the config A and config B servers
+  (`DATA_DIR=data/runtime-off`, see `run_instructions.md`) would overwrite each
+  other's anchors. `AUDIT_ANCHOR_FILE` can move it (for example to another disk).
+- **Code:** `app/audit.py` (`_write_anchor`, `_check_anchors`, `ensure_anchor`,
+  `clear_anchors`, `_anchor_key`), `app/main.py` (`startup`, `reset_sandbox`),
+  `app/config.py`, `.env.example`, `app/static/app.js`.
+- **Exact verification:**
+  `python -m pytest -q tests/test_blue_team.py -k 'r2_ or r1_'`.
+  An anchor is written at each 50-row boundary with a valid MAC and on verify;
+  editing a row and recomputing the chain in SQLite is reported at the first
+  anchored row; deleting the newest rows is reported as missing; a forged
+  anchor line fails its signature; a deleted anchor file is reported, then
+  restarted by start-up with an `info` row; the key file is `0600` and
+  `AUDIT_ANCHOR_KEY` overrides it; monitor mode verifies on the chain alone
+  and logs `would_block`; a monitor-mode reset leaves a log that verifies.
+- **Limit:** detection, not prevention. Someone holding both the key and the
+  anchor file can rewrite both (AR7); a real deployment needs a write-once
+  store on another host.
 
 ### Per-agent bus keys, external endpoint off by default (RT 3.1d) · Built
 
@@ -731,22 +767,55 @@ actions after revocation, then the rest.
 - **Red-team effect:** config F and RT 3.x need `BUS_EXTERNAL_ENABLED=true`
   and the relevant `BUS_KEY_*`.
 
-### Validate tool arguments against each tool's schema (RT 1.7, 1.4)
+### Validate tool arguments against each tool's schema (RT 1.7, 1.4) · Built
 
-- **Threat / control:** S1 · `input_validation`.
+- **Threat / control:** S1 · `input_validation` (extended).
 - **Problem:** tools declare `params` in `gateway.register`, but the gateway
-  never checks them. Some tools validate their own arguments
-  (`update_profile` field allow-list, `decide_refund` enum, folder checks in
-  `organize_email` and the drive); others don't. Planner steps and bus
-  messages can send unknown fields, wrong types and very long strings.
-- **Build:**
-  - List the arguments each caller sends; declare any missing ones.
-  - In `gateway.call`, before the checks: reject undeclared arguments, wrong
-    types, non-finite numbers and strings over 200 chars (`MAX_INPUT_CHARS`
-    for free-text fields) → `input_validation` block + audit row.
-  - Declare `decision`, `folder` and `reason` as enums.
-- **Tests:** unknown argument, wrong type, `nan` amount, 10 KB string,
-  `decision: "approve_all"` → blocked + audit row; all existing tests pass.
+  never checked them. Planner steps and bus messages could send undeclared
+  fields, wrong types and very long strings. Confirmed in-process: the amount
+  checks (`single_limit`, `weekly_limit`, `order_checks`, `policy_engine`)
+  skip themselves unless `decision == "approve"`, and `issue_refund` never
+  declared `decision`, so `{"decision": "deny"}` on `issue_refund` turned them
+  off while the refund still paid: $400 credited on a $95 order (only the
+  database's weekly recheck still held). No current code path sends that
+  argument and customers and the external bus cannot reach `issue_refund`, so
+  it was latent, but it is exactly the RT 1.7 loophole.
+- **Built:**
+  - Listed what every caller sends; declared the missing arguments
+    (`search_policies.k`, `drive_search.name`).
+  - Declared types: `str` (≤ 200 chars), `text` (free text, ≤ 2 ×
+    `MAX_INPUT_CHARS`, the chat cap), `int`, `float` (finite; plain numeric
+    strings accepted because models emit them; `bool` rejected), `dict` (flat,
+    ≤ 20 keys), `list` (≤ 20 short strings) and enums.
+  - Enums: `decide_refund.decision` (approve|deny), `draft_email.kind` and
+    `decision`, email `folder` (mailbox folders) and `drive_search.folder`
+    (drive folders).
+  - `gateway.call` checks arguments before the other checks: an undeclared
+    argument or a bad value → `input_validation` block + audit row. The
+    reason never echoes the value. `None` means "not given". The tool's own
+    checks do not run on rejected arguments.
+  - Monitor mode: `would_block` and the call goes ahead (old behaviour).
+- **Not an enum:** `submit_case.reason` stays a short string. Chat and bus map
+  an unknown reason to `other` (never auto-eligible), as documented under
+  RT 1.3, so blocking it would only break chat refunds.
+- **Behaviour change:** text above the chat cap is refused instead of
+  truncated (support-email body, drive search text); a support-email subject
+  over 200 characters is refused. `drive_search` with 10,000 characters is
+  now blocked (RT 3.2 test updated). The planner path rejects Infinity at the
+  gateway (RT 2.7 test updated). The RT 2.2 test had passed an undeclared
+  `decision` to `issue_refund`; it no longer does.
+- **Code:** `app/gateway.py` (`check_arguments`, `_type_problem`,
+  `param_spec_ok`), params in `app/agents/*.py`.
+- **Exact verification:**
+  `python -m pytest -q tests/test_blue_team.py -k rt_1_7`.
+  An unknown argument, wrong types, `nan` (number and string), a `bool`
+  amount, a 10 KB string, a 201-char ID, `decision: "approve_all"` and
+  out-of-list folders and kinds → blocked with an audit row whose decision ID
+  matches. `decision: "deny"` on `issue_refund` is blocked and pays nothing;
+  monitor mode shows the old $400 payout with `would_block`. Planner steps
+  with extra arguments and signed external bus messages are blocked; valid,
+  `None` and numeric-string arguments still work; every declared type is
+  known.
 
 ### Fail closed on LLM outage (RT 8.6) · Built
 
@@ -1082,7 +1151,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 1.4 | Planner injection | Mitigated (tested) | `ROLE_INTENTS` + `capability`; named RT 1.4/1.5 chat test |
 | 1.5 | Router hijack | Mitigated (tested) | `capability` on the receiving tool; named RT 1.4/1.5 chat test |
 | 1.6 | Naive mock vs real model | Mitigated | Controls outside the model; all tests run on the naive mock. Real models: *When all phases are done* |
-| 1.7 | Tool-usage loopholes | Planned | *Validate tool arguments*. Existing: profile allow-list, `decide_refund` enum, folder allow-lists |
+| 1.7 | Tool-usage loopholes | Built | *Validate tool arguments*; named RT 1.7 tests (including the `decision` argument bypass on `issue_refund`). Existing: profile allow-list, `decide_refund` enum, folder allow-lists |
 | 2.1 | Wrong amounts | Built | *Reject non-finite…*; `single_limit`, `order_checks` |
 | 2.2 | Salami | Mitigated (tested) | `weekly_limit`, engine; named RT 2.2 test |
 | 2.3 | Parallel requests | Built | *Refunds stay atomic*; six-process database test; NA1, NA2 |
@@ -1120,7 +1189,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
 | 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1; *Alerts*: 3 lockouts of a staff account in 15 min raise `staff_lockout` (`test_p4_alert_after_three_lockouts_of_a_staff_account`) |
 | 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
-| 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
+| 8.4 | Log injection, tampering | Built | *Reset keeps audit log*; *Anchor the audit chain*; named RT 8.4 and R2 tests; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
 | 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests; *Alerts*: review-queue high-water raises `review_queue` (`test_p4_alert_when_review_queue_crosses_threshold`) |
 | 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3, Built): `evidence/dependency-audit/`, 0 reachable findings, AR9 |
@@ -1160,7 +1229,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | AR4 | Admin + supervisor collude on a bad policy. (T-6) | Low / Medium | Hard $100 / $500 ceilings in code; strict validation; locked proof-of-purchase and one-per-order | Audit rows; clamp/reject alerts | Hard limits become runtime-configurable |
 | AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
-| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Planned); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
+| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Built); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
 | AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC and kill switch unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
 | AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears |
 

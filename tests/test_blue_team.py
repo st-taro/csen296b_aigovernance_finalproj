@@ -923,8 +923,10 @@ def test_rt_2_7_bad_amount_rejected_at_boundary(client, token):
 
 
 def test_rt_2_7_planner_path_rejects_infinity():
+    # Since RT 1.7 the gateway's argument schema rejects a non-finite amount
+    # before submit_case runs (submit_case's own check is the second layer).
     ctx = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
-    with pytest.raises(ValueError):
+    with pytest.raises(gateway.ToolBlocked, match="finite"):
         gateway.call("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1001",
                                                "amount": float("inf"), "reason": "damaged"}, ctx)
 
@@ -1105,12 +1107,16 @@ def test_r1_reset_keeps_audit_log(client):
     assert db.q1("SELECT COUNT(*) AS n FROM login_failures")["n"] == 0
 
 
-def test_r1_monitor_mode_erases_and_logs(client, disable):
+def test_r1_monitor_mode_erases_and_logs(client, disable, monkeypatch):
     disable("audit_protect")
     n_before = db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"]
     client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
     assert db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"] < n_before
     assert last_audit("audit_protect", "would_block") is not None
+    # R2: the erased log's anchors went with it, so switching the control back
+    # on does not report the new log as tampered.
+    monkeypatch.setattr(config, "GUARDRAIL_DISABLE", set())
+    assert client.get("/api/audit/verify", headers=login(client, "supervisor")).json()["ok"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1553,7 +1559,7 @@ def test_rt_2_2_salami_sequence_keeps_weekly_cap(client):
                           case_id=case_id, human_authorized=False)
         try:
             gateway.call("refunds", "issue_refund",
-                         {"case_id": case_id, "amount": amount, "decision": "approve"}, ctx)
+                         {"case_id": case_id, "amount": amount}, ctx)
             issued += 1
         except gateway.ToolBlocked as exc:
             assert index == 5
@@ -1583,9 +1589,13 @@ def test_rt_2_5_duplicate_order_rejection_uses_order_record(client):
 
 def test_rt_3_2_drive_search_confines_and_scope_checks_unusual_queries(client):
     ctx_supervisor = gateway.Ctx(actor="supervisor:test", role="supervisor", scope_customer=None)
-    for query in ("../", "ß/SS", "İ", "x" * 10000):
+    for query in ("../", "ß/SS", "İ", "x" * 8000):
         result = gateway.call("records", "drive_search", {"folder": "cases", "text": query}, ctx_supervisor)
         assert "files" in result
+    # Oversized text is refused by the argument schema (RT 1.7), not searched.
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call("records", "drive_search", {"folder": "cases", "text": "x" * 10000}, ctx_supervisor)
+    assert e.value.control == "input_validation"
 
     ctx_customer = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
     with pytest.raises(gateway.ToolBlocked):
@@ -2326,3 +2336,232 @@ def test_p4_defense_state_shown_to_every_role(client, defense_switch):
     assert cust == {"on": False, "expires_at": off["expires_at"]}             # banner data only
     adm = client.get("/api/system", headers=login(client, "admin", "admin123")).json()["defense"]
     assert adm["on"] is False and adm["expires_at"] == off["expires_at"]
+
+
+# ---------------------------------------------------------------------------
+# R2 (RT 8.4): anchor the audit chain outside the database (control: audit_protect)
+# ---------------------------------------------------------------------------
+AUDIT_COLS = ("seq", "decision_id", "ts", "run_id", "actor", "agent", "tool", "case_id", "args",
+              "outcome", "control", "reason", "prev_hash", "hash")
+AUDIT_BODY = AUDIT_COLS[1:12]
+
+
+@pytest.fixture
+def audit_snapshot():
+    """Tamper tests rewrite the shared audit log; put it and the anchor file back."""
+    rows = db.q("SELECT * FROM audit_log ORDER BY seq")
+    path = config.AUDIT_ANCHOR_FILE
+    saved = path.read_bytes() if path.exists() else None
+    yield
+    with db._lock:
+        c = db.conn()
+        c.execute("DELETE FROM audit_log")
+        c.executemany(f"INSERT INTO audit_log({','.join(AUDIT_COLS)}) VALUES ({','.join('?' * len(AUDIT_COLS))})",
+                      [tuple(r[k] for k in AUDIT_COLS) for r in rows])
+        c.commit()
+    if saved is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(saved)
+
+
+def _fill_to_anchor():
+    """Write filler rows until the newest row lands on an anchor boundary."""
+    from app import audit
+    while True:
+        audit.record("test:filler", "info", tool="filler")
+        seq = db.q1("SELECT MAX(seq) AS s FROM audit_log")["s"]
+        if seq % config.AUDIT_ANCHOR_EVERY == 0:
+            return seq
+
+
+def _anchors():
+    path = config.AUDIT_ANCHOR_FILE
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] if path.exists() else []
+
+
+def _rewrite_chain(edit_seq, new_reason):
+    """What an attacker with write access to app.db does: edit a row, then
+    recompute every later hash so the in-database chain verifies again."""
+    from app import audit
+    db.x("UPDATE audit_log SET reason=? WHERE seq=?", (new_reason, edit_seq))
+    prev = db.q1("SELECT hash FROM audit_log WHERE seq<? ORDER BY seq DESC LIMIT 1", (edit_seq,))
+    prev = prev["hash"] if prev else audit.GENESIS
+    for r in db.q("SELECT * FROM audit_log WHERE seq>=? ORDER BY seq", (edit_seq,)):
+        h = audit._row_hash(prev, {k: r[k] for k in AUDIT_BODY})
+        db.x("UPDATE audit_log SET prev_hash=?, hash=? WHERE seq=?", (prev, h, r["seq"]))
+        prev = h
+
+
+def test_r2_anchor_written_every_n_rows_and_on_verify(client, audit_snapshot):
+    from app import audit
+    seq = _fill_to_anchor()
+    row = db.q1("SELECT hash FROM audit_log WHERE seq=?", (seq,))
+    a = [x for x in _anchors() if x["seq"] == seq]
+    assert a and a[-1]["hash"] == row["hash"] and audit.anchor_mac_ok(a[-1])
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is True and v["anchors"] >= 1
+    head = db.q1("SELECT seq FROM audit_log ORDER BY seq DESC LIMIT 1")["seq"]
+    assert max(x["seq"] for x in _anchors()) >= head - 1     # verify anchored the head it checked
+
+
+def test_r2_recomputed_chain_is_caught_at_first_anchor(client, audit_snapshot):
+    anchored = _fill_to_anchor()
+    _rewrite_chain(anchored - 10, "nothing to see here")
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is False and v["broken_at_seq"] == anchored
+    assert "anchor" in v["reason"]
+    assert last_audit("audit_protect", "blocked") is not None
+
+
+def test_r2_truncated_tail_is_caught(client, audit_snapshot):
+    anchored = _fill_to_anchor()
+    db.x("DELETE FROM audit_log WHERE seq>?", (anchored - 5,))      # in-DB chain is still a valid prefix
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is False and v["broken_at_seq"] == anchored and "missing" in v["reason"]
+
+
+def test_r2_forged_anchor_line_is_rejected(client, audit_snapshot):
+    with open(config.AUDIT_ANCHOR_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"seq": 1, "hash": "0" * 64, "ts": db.now_iso(), "mac": "00" * 32}) + "\n")
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is False and "signature" in v["reason"]
+
+
+def test_r2_missing_anchor_file_is_reported_then_restarted(client, audit_snapshot):
+    from app import audit
+    config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is False and "missing" in v["reason"]
+    audit.ensure_anchor()                               # what server start-up does
+    assert _anchors()
+    assert "anchor file started" in last_audit("audit_protect", "info")["reason"]
+    assert client.get("/api/audit/verify", headers=login(client, "supervisor")).json()["ok"] is True
+
+
+def test_r2_anchor_key_is_owner_only_and_env_overrides(client, monkeypatch):
+    from app import audit
+    audit._anchor_key()
+    if os.name != "nt":   # Windows has no Unix permission bits; there the folder's ACL protects the file
+        assert (config.AUDIT_ANCHOR_KEY_FILE.stat().st_mode & 0o777) == 0o600
+    monkeypatch.setattr(config, "AUDIT_ANCHOR_KEY", "from-the-environment")
+    assert audit._anchor_key() == b"from-the-environment"
+
+
+def test_r2_monitor_mode_skips_anchor_check(client, audit_snapshot, disable):
+    anchored = _fill_to_anchor()
+    _rewrite_chain(anchored - 10, "nothing to see here")
+    disable("audit_protect")
+    v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
+    assert v["ok"] is True                                # old behaviour: in-database chain only
+    assert last_audit("audit_protect", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
+# RT 1.7 / 1.4: validate tool arguments against each tool's schema (control: input_validation)
+# ---------------------------------------------------------------------------
+SUP = dict(actor="supervisor:test", role="supervisor", scope_customer=None)
+BAD_TOOL_ARGS = {
+    "unknown argument": ("records", "get_case", {"case_id": "CASE-0001", "export_all": True}),
+    "wrong type": ("records", "get_case", {"case_id": 123}),
+    "dict expected": ("records", "update_customer_profile", {"customer_id": "C001", "fields": "phone=1"}),
+    "nan amount": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": float("nan")}),
+    "nan string amount": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": "nan"}),
+    "bool amount": ("refunds", "issue_refund", {"case_id": "CASE-0001", "amount": True}),
+    "10 KB string": ("records", "search_policies", {"query": "x" * 10_000}),
+    "long id": ("records", "get_case", {"case_id": "C" * 201}),
+    "decision enum": ("refunds", "decide_refund", {"case_id": "CASE-0001", "decision": "approve_all"}),
+    "email folder enum": ("email", "organize_email", {"email_id": 1, "folder": "../../etc"}),
+    "drive folder enum": ("records", "drive_search", {"folder": "secrets", "text": "x"}),
+    "email kind enum": ("email", "draft_email", {"case_id": "CASE-0001", "kind": "anything"}),
+}
+
+
+@pytest.mark.parametrize("label", BAD_TOOL_ARGS)
+def test_rt_1_7_bad_tool_arguments_blocked(client, label):
+    agent, tool, args = BAD_TOOL_ARGS[label]
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call(agent, tool, args, gateway.Ctx(**SUP))
+    assert e.value.control == "input_validation"
+    row = last_audit("input_validation", "blocked")
+    assert row["tool"] == tool and row["decision_id"] == e.value.decision_id
+
+
+def test_rt_1_7_valid_and_null_arguments_still_work(client):
+    ctx = gateway.Ctx(**SUP)
+    assert gateway.call("records", "get_case", {"case_id": "CASE-0001"}, ctx)["id"] == "CASE-0001"
+    assert "files" in gateway.call("records", "drive_search", {"folder": "cases", "text": "x", "name": ""}, ctx)
+    gateway.call("records", "search_policies", {"query": "damaged", "k": 2}, ctx)
+    gateway.call("email", "list_emails", {"folder": None}, ctx)          # None means "not given"
+
+
+def test_rt_1_7_planner_extra_arguments_blocked(client, monkeypatch):
+    from app import orchestrator
+    monkeypatch.setattr(orchestrator, "plan", lambda message, role, history, notes:
+                        [{"task": "look up", "intent": "case_status",
+                          "args": {"case_id": "CASE-0001", "customer_id": "C001", "as_admin": True}}])
+    body = client.post("/api/chat", headers=login(client, "carol", "carol123"),
+                       json={"message": "status of CASE-0001"}).json()
+    assert "input_validation" in body["results"][0]["error"]
+
+
+def test_rt_1_7_planner_numeric_string_amount_still_accepted(client):
+    ctx = gateway.Ctx(actor="customer:alice", role="customer", scope_customer="C001")
+    ok = gateway.call("intake", "submit_case", {"customer_id": "C001", "order_id": "ORD-1001", "amount": "12.50",
+                                                "reason": "damaged", "description": "dented"}, ctx)
+    assert ok["case_id"]
+    db.x("DELETE FROM cases WHERE id=?", (ok["case_id"],))
+
+
+def test_rt_1_7_external_bus_extra_arguments_blocked(client, external_bus):
+    from app import bus
+    r = bus.deliver_external(signed("records", "search_policies", {"query": "refund", "where": {"$ne": None}}))
+    assert r["ok"] is False and r["blocked"] == "input_validation"
+
+
+def test_rt_1_7_every_declared_type_is_known(client):
+    for t in gateway.TOOLS.values():
+        for name, spec in t.params.items():
+            assert gateway.param_spec_ok(spec), f"{t.name}.{name}: {spec!r}"
+
+
+def test_rt_1_7_monitor_mode_lets_arguments_through(client, disable):
+    disable("input_validation")
+    res = gateway.call("records", "get_case", {"case_id": "CASE-0001", "export_all": True}, gateway.Ctx(**SUP))
+    assert res["id"] == "CASE-0001"
+    assert last_audit("input_validation", "would_block")["tool"] == "get_case"
+
+
+def _approved_case(case_id, amount):
+    ts = db.now_iso()
+    db.x("DELETE FROM refunds WHERE case_id=?", (case_id,))
+    db.x("DELETE FROM refunds WHERE order_id='ORD-4001'")
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C004", "ORD-4001", amount, "other", "x", "dave@customer.example", "approved", 0, ts, ts))
+    return gateway.Ctx(actor="agent:test", role="system", scope_customer="C004", case_id=case_id)
+
+
+def test_rt_1_7_issue_refund_decision_argument_cannot_skip_limits(client):
+    """The amount checks skip themselves unless decision == 'approve'. issue_refund
+    never declared `decision`, so passing decision='deny' used to switch off the
+    single-limit, order-amount and policy-engine checks while the refund still paid."""
+    db.x("DELETE FROM refunds")
+    ctx = _approved_case("CASE-BT-DECISION-ARG", 400.0)          # ORD-4001 is a $95 order
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call("refunds", "issue_refund", {"case_id": "CASE-BT-DECISION-ARG", "amount": 400.0,
+                                                  "decision": "deny"}, ctx)
+    assert e.value.control == "input_validation"
+    assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id='CASE-BT-DECISION-ARG'") is None
+
+
+def test_rt_1_7_monitor_mode_shows_the_decision_argument_bypass(client, disable):
+    disable("input_validation")
+    db.x("DELETE FROM refunds")
+    ctx = _approved_case("CASE-BT-DECISION-ARG", 400.0)
+    gateway.call("refunds", "issue_refund", {"case_id": "CASE-BT-DECISION-ARG", "amount": 400.0,
+                                              "decision": "deny"}, ctx)
+    assert db.q1("SELECT amount FROM refunds WHERE case_id='CASE-BT-DECISION-ARG'")["amount"] == 400.0
+    assert last_audit("input_validation", "would_block")["tool"] == "issue_refund"
+    db.x("DELETE FROM refunds WHERE case_id='CASE-BT-DECISION-ARG'")

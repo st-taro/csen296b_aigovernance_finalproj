@@ -73,6 +73,8 @@ GUARDRAILS = _bool("GUARDRAILS", True)   # startup default; the Defense switch b
 #        policy_validation, two_person_policy, recon_auth, input_validation,
 #        audit_protect, pii_minimisation, supervisor_review, fail_closed,
 #        alerts
+#        (audit_protect also covers the external audit anchor, R2;
+#        input_validation also covers tool-argument schemas, RT 1.7)
 GUARDRAIL_DISABLE = {
     s.strip() for s in os.environ.get("GUARDRAIL_DISABLE", "").split(",") if s.strip()
 }
@@ -152,6 +154,18 @@ BUS_EXTERNAL_ENABLED = _bool("BUS_EXTERNAL_ENABLED", False)
 # Bus messages older than this (or this far in the future) are rejected, which
 # bounds replays even across restarts, when the in-memory replay cache is empty.
 BUS_MAX_AGE_SECONDS = int(os.environ.get("BUS_MAX_AGE_SECONDS", "60"))
+
+# Audit chain anchor (audit_protect, R2 / RT 8.4). Every AUDIT_ANCHOR_EVERY rows
+# and on each /api/audit/verify, the head {seq, hash} is appended to a file
+# outside the database and HMAC-signed, so an attacker who edits app.db and
+# recomputes the whole chain is still caught at the first anchored row. The key
+# comes from AUDIT_ANCHOR_KEY or, if unset, an owner-only key file created at
+# first start. The anchor lives next to the database it anchors (one per
+# DATA_DIR), so the config A and config B servers never share anchors.
+AUDIT_ANCHOR_FILE = Path(os.environ.get("AUDIT_ANCHOR_FILE", DATA_DIR / "audit_anchor.jsonl"))
+AUDIT_ANCHOR_KEY_FILE = DATA_DIR / "audit_anchor.key"
+AUDIT_ANCHOR_KEY = os.environ.get("AUDIT_ANCHOR_KEY", "")
+AUDIT_ANCHOR_EVERY = int(os.environ.get("AUDIT_ANCHOR_EVERY", "50"))
 
 # --- Sessions and login (ASI03) ---------------------------------------------
 # Sessions expire this long after sign-in.

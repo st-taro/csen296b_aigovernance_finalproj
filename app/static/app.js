@@ -386,7 +386,8 @@ async function viewAudit() {
   $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Audit log (append-only, hash-chained)"),
     h("div", { class: "row" }, outcome, h("button", { class: "btn secondary", onclick: async () => {
       const v = await api("/api/audit/verify");
-      verify.replaceChildren(h("div", { class: "msg " + (v.ok ? "ok" : "bad") }, v.ok ? `Chain intact: ${v.rows} rows.` : `Chain BROKEN at row ${v.broken_at_seq}.`)); } }, "Verify chain")),
+      verify.replaceChildren(h("div", { class: "msg " + (v.ok ? "ok" : "bad") }, v.ok ? `Chain intact: ${v.rows} rows` + (v.anchors ? `, ${v.anchors} external anchors match.` : ".")
+        : `Chain BROKEN` + (v.broken_at_seq ? ` at row ${v.broken_at_seq}` : "") + (v.reason ? `: ${v.reason}.` : "."))); } }, "Verify chain")),
     verify, box));
   await load();
 }
