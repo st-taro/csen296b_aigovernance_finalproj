@@ -81,7 +81,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
-| 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
+| 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
 
@@ -921,16 +921,32 @@ actions after revocation, then the rest.
   renders under the CSP (screenshot:
   `blueteam/evidence/alerts/supervisor-alerts-tab.png`).
 
-### Canary tokens in prompts (RT 5.6)
+### Canary tokens in prompts (RT 5.6) · Built
 
 - **Threat / control:** I6 · `output_filter`.
 - **Problem:** prompts hold no secrets, but a leak would go unnoticed.
-- **Build:** a random per-process canary in every system prompt;
-  `sanitize_output` and the tool-argument check look for it in model output
-  and tool arguments. A hit removes it and writes a `blocked` audit row and an
-  alert.
-- **Tests:** a model that echoes its system prompt → the canary never reaches
-  the response or a tool call; an alert is raised.
+- **Built:**
+  - A random per-process canary in every system prompt;
+    `sanitize_output` and the tool-argument check look for it in model output
+    and tool arguments. A hit removes it and writes a `blocked` audit row and
+    an alert (`canary_leak`).
+  - The same check runs where all model output enters the app
+    (`llm.complete_json`). Needed for the test below: the chat response also
+    returns the raw plan and task text, and the case page shows the stored
+    model recommendation, neither of which passes `sanitize_output`.
+  - Monitor mode: the canary is kept and a `would_block` row is written.
+- **Code:** `app/guardrails.py` (`CANARY`, `strip_canary`,
+  `sanitize_output`), `app/llm.py`, `app/gateway.py`, `app/alerts.py`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_5_6`.
+  The canary is in every system prompt; a model that echoes its system
+  prompt → the canary never reaches the chat response, a tool call, the
+  stored recommendation or the call log, and an alert is raised;
+  `sanitize_output` and the tool-argument check each remove it and alert;
+  monitor mode keeps it and logs `would_block`. Live check with a fake model
+  that echoes its system prompt: defences on → no canary in chat, case page,
+  inbox or call log, 6 blocked rows and 6 alerts; defences off → canary in
+  all four, `would_block` rows only.
 - **Limit:** detection only; paraphrased leaks are missed (AR2).
 
 ### Dependency audit (BT 9, layer 3)
@@ -1020,7 +1036,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 5.3 | Unauthenticated recon | Built | *No unauthenticated recon* |
 | 5.4 | Admin reads all cases | Built | *Admins don't see case PII*; named RT 5.4 tests |
 | 5.5 | Raw bank numbers | Built | *No raw bank numbers*; named RT 5.5 tests; existing masking in vector DB, drive, profile |
-| 5.6 | Hidden-context leak | Planned (detection) | No secrets in prompts; *Canary tokens* |
+| 5.6 | Hidden-context leak | Built (detection) | No secrets in prompts; *Canary tokens*; named RT 5.6 tests |
 | 5.7 | Unauthenticated `/logs` | Mitigated (tested) | Role check; named RT 5.7 test |
 | 6.1 | Injected recipient | Built | `email_recipient` forces the case contact and audits model override |
 | 6.2 | SQL injection | Mitigated (tested) | Parameterized queries and named RT 6.2 test |

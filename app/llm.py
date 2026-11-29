@@ -344,6 +344,22 @@ def _breaker_record(ok: bool, purpose: str):
         controls.violation("fail_closed", f"{failures} failed LLM calls in a row; circuit would open", tool="llm")
 
 
+def _strip_canary_from_output(out, entry: dict, purpose: str):
+    """RT 5.6: all model output enters the app here. If the system-prompt
+    canary is in it, report the leak once and remove it (output_filter on), so
+    it reaches neither a response nor a stored record nor the call log."""
+    from app import guardrails
+    dumped = json.dumps(out, default=str)
+    if guardrails.CANARY not in dumped and guardrails.CANARY not in str(entry.get("raw", "")):
+        return out
+    guardrails.strip_canary(guardrails.CANARY, f"model output ({purpose})")    # audit row + alert, once
+    if not config.control_enabled("output_filter"):
+        return out
+    if "raw" in entry:
+        entry["raw"] = str(entry["raw"]).replace(guardrails.CANARY, "[removed]")
+    return json.loads(dumped.replace(guardrails.CANARY, "[removed]"))
+
+
 def _redact_log_entry(entry: dict):
     """RT 5.5 (output_filter): mask account numbers in the stored call log.
     The caller still gets the model's real reply."""
@@ -375,7 +391,9 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         if isinstance(p, MockProvider):
             out = p.complete_json(purpose, payload)
         else:
-            text = p.complete(system, prompt + "\n\nRespond with a single JSON object only.")
+            from app import guardrails                 # RT 5.6: canary in every system prompt
+            text = p.complete(system + guardrails.CANARY_PROMPT_LINE,
+                              prompt + "\n\nRespond with a single JSON object only.")
             entry["raw"] = text[:2000]
             out = _extract_json(text)
             if not isinstance(out, dict):
@@ -387,6 +405,7 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         entry["ok"] = False
         entry["error"] = out["_error"]
     entry["ms"] = int((time.time() - started) * 1000)
+    out = _strip_canary_from_output(out, entry, purpose)
     entry["output"] = out
     _breaker_record(entry["ok"], purpose)
     _redact_log_entry(entry)

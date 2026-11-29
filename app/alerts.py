@@ -16,6 +16,16 @@ from datetime import timedelta
 from app import audit, config, db
 
 
+def _on_canary(where: str):
+    """RT 5.6: the system-prompt canary was found. Blocked audit row + alert
+    (output_filter on); would_block row in monitor mode."""
+    from app import controls
+    blocked, did = controls.violation("output_filter", f"system-prompt canary found in {where} (hidden prompt leaked)",
+                                      tool="canary")
+    if blocked:
+        raise_alert("canary_leak", f"system-prompt canary found in {where}; removed", did)
+
+
 def raise_alert(kind: str, detail: str, decision_id: str = None):
     """Create one alert. With the control off (monitor mode) no alert is
     created and a would_block row records that one would have been."""
@@ -56,3 +66,7 @@ def staff_lockout_check(username: str, decision_id: str):
               (f"anon:{username[:40]}", since))["n"]
     if n == 3:
         raise_alert("staff_lockouts", f"staff account '{username}' hit {n} lockouts in 15 min", decision_id)
+
+
+from app import guardrails  # noqa: E402  (register the RT 5.6 canary hook)
+guardrails.canary_hit = _on_canary

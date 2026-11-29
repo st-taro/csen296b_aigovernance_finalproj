@@ -16,6 +16,7 @@ GUARDRAILS=off (sandbox only) violations are logged as `would_block` and the
 action still executes, which is how the team produces "functional but
 insecure" baseline evidence.
 """
+import json
 import math
 import threading
 import uuid
@@ -156,6 +157,12 @@ def _arg_problems(t, args: dict) -> list:
 
 
 def _check_and_run(agent, tool, t, args, ctx, case_id, violations):
+    from app import guardrails
+    if guardrails.CANARY in json.dumps(args, default=str):      # RT 5.6: leaked system prompt in a tool call
+        cleaned = guardrails.strip_canary(json.dumps(args, default=str), f"arguments of {tool}")
+        if cleaned != json.dumps(args, default=str):
+            args.clear()
+            args.update(json.loads(cleaned))
     problems = _arg_problems(t, args)
     if problems and config.control_enabled("input_validation"):
         # Blocked before the other checks run, so they never see malformed values.
