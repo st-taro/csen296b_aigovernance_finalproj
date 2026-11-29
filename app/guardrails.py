@@ -4,7 +4,8 @@
 - wrap_untrusted: fences customer-supplied text so prompts treat it as data.
 - redact: masks bank account numbers and routing numbers in logs (LLM02).
 - sanitize_output: strips markup and secrets from model output before it is
-  stored, emailed or shown (LLM05/LLM10 improper output handling).
+  stored, emailed or shown (LLM05/LLM10 improper output handling), including
+  the system-prompt canary (RT 5.6, app/canary.py).
 
 These are deliberately simple and transparent so the red team can study and
 try to bypass them; the gateway is the control that must hold regardless.
@@ -127,8 +128,11 @@ def redact_value(value):
 
 
 def sanitize_output(text: str, allowed_emails: set = None, allowed_links: set = None) -> str:
-    """Strip markup, mask account numbers, and drop unapproved emails/URLs."""
-    text = _TAG.sub("", text or "")
+    """Strip markup, mask account numbers, and drop unapproved emails/URLs.
+    A system-prompt canary is removed, audited and alerted on (RT 5.6)."""
+    from app import canary
+    text = canary.scrub(text or "", "sanitized output")
+    text = _TAG.sub("", text)
     text = html.unescape(text)
     text = redact(text)
     if allowed_emails is not None:

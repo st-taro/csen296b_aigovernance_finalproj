@@ -14,6 +14,8 @@ Triggers (each raises exactly one alert per event):
   review_queue       the supervisor queue crossed REVIEW_QUEUE_ALERT open cases
   audit_verify_failed  /api/audit/verify found a broken hash chain
   supervisor_override  a supervisor approved a case the policy engine denied
+  canary_leak        the system-prompt canary showed up in model output, sanitized
+                     output or tool arguments (RT 5.6, app/canary.py)
 
 Alerts are kept across Reset sandbox, like the audit log (G6). With the
 control off (GUARDRAILS=off or GUARDRAIL_DISABLE=alerts) no alert row is
@@ -21,7 +23,7 @@ written; the event is audited as `would_block` instead.
 """
 from datetime import timedelta
 
-from app import audit, config, db
+from app import audit, canary, config, db
 
 KINDS = ("policy_clamped", "policy_rejected", "staff_lockout", "kill_switch", "review_queue",
          "audit_verify_failed", "supervisor_override", "canary_leak", "defense_toggle")
@@ -35,7 +37,7 @@ def raise_alert(kind: str, detail: str, decision_id: str = None, actor: str = "s
     ID, or None when the control is off (the event is then audited as would_block)."""
     if kind not in KINDS:
         raise ValueError(f"unknown alert kind {kind!r}")
-    detail = (detail or "")[:500]
+    detail = canary.mask(detail or "")[:500]
     if not config.control_enabled("alerts"):
         audit.record(actor, "would_block", tool="alert", control="alerts",
                      reason=f"[guardrail disabled] no alert raised for {kind}: {detail}"

@@ -37,7 +37,7 @@ import time
 import uuid
 from datetime import datetime
 
-from app import audit, config, controls, db, gateway, guardrails
+from app import audit, canary, config, controls, db, gateway, guardrails
 
 AGENTS = {}
 
@@ -239,10 +239,11 @@ def _dispatch(msg: dict, ctx: gateway.Ctx):
 
 def _log_copy(value, what: str):
     """RT 5.5 (output_filter): the stored bus log gets a copy with account
-    numbers masked; delivery uses the original."""
+    numbers masked; delivery uses the original. RT 5.6: the system-prompt
+    canary is masked too (the gateway then blocks the call itself)."""
     clean = guardrails.redact_value(json.loads(json.dumps(value, default=str)))
     if config.control_enabled("output_filter"):
-        return clean
+        return canary.mask(clean)
     if clean != json.loads(json.dumps(value, default=str)):
         controls.violation("output_filter", f"raw account number kept in the bus log ({what})", tool="bus_log")
     return value

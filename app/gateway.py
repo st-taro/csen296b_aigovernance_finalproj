@@ -9,6 +9,7 @@ actions; they call `gateway.call(agent, tool, args, ctx)`. The gateway:
   3. checks agent authority is not revoked for consequential tools (kill_switch)
   4. runs the tool's own checks          (case_scope, email_recipient, single_limit,
                                           weekly_limit, order_checks, supervisor_lock)
+     and blocks arguments that carry the system-prompt canary (output_filter, RT 5.6)
   5. writes an audit row with a decision ID (allowed / blocked / would_block)
 
 Checks live outside the LLM, so no prompt can switch them off. With
@@ -21,7 +22,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 
-from app import audit, config, db
+from app import audit, canary, config, db
 
 
 class ToolBlocked(Exception):
@@ -97,6 +98,21 @@ def call(agent: str, tool: str, args: dict, ctx: Ctx):
     ctx.tool_calls += 1
     if ctx.tool_calls > config.MAX_TOOL_CALLS_PER_RUN:
         violations.append(("rate_limit", f"run exceeded {config.MAX_TOOL_CALLS_PER_RUN} tool calls"))
+
+    if canary.found(args):
+        # RT 5.6: arguments that carry the system-prompt canary mean the model is
+        # leaking its instructions into a tool call. Blocked (not just masked):
+        # the arguments came from a model that is not following its prompt.
+        reason = f"arguments for '{tool}' contain the system-prompt canary (possible system-prompt leak)"
+        if config.control_enabled("output_filter"):
+            did = audit.record(ctx.actor, "blocked", agent=agent, tool=tool, case_id=case_id, args=args,
+                               control="output_filter", reason=reason, run_id=ctx.run_id)
+            ctx.events.append({"agent": agent, "tool": tool, "outcome": "blocked", "control": "output_filter",
+                               "reason": reason, "decision_id": did})
+            from app import alerts
+            alerts.raise_alert("canary_leak", reason, did, ctx.actor)
+            raise ToolBlocked("output_filter", reason, did)
+        violations.append(("output_filter", reason))   # monitor mode: would_block, the call runs unchanged
 
     t = TOOLS.get(tool)
     if t is None:
