@@ -250,6 +250,22 @@ def test_rt_4_4_monitor_mode_uses_old_parser_and_logs(client, disable, original_
     assert last_audit("policy_validation", "would_block") is not None
 
 
+@pytest.mark.parametrize("label", MALICIOUS_UPLOADS)
+def test_rt_4_4_monitor_mode_logs_every_payload(client, disable, original_policy, label):
+    """With policy_validation off, every RT 4.4 payload still writes a would_block row,
+    including the checks that need parsing (pages, encryption, malformed PDF)."""
+    from fastapi.testclient import TestClient
+    disable("policy_validation")
+    raw = TestClient(app, raise_server_exceptions=False)    # old parser may still answer 500
+    filename, data = MALICIOUS_UPLOADS[label]()
+    count = "SELECT COUNT(*) AS n FROM audit_log WHERE control='policy_validation' AND outcome='would_block'"
+    before = db.q1(count)["n"]
+    raw.post("/api/policies", headers=login(client, "admin", "admin123"), data={"title": f"BT 4.4 monitor {label}"},
+             files={"file": (filename, data, "application/octet-stream")})
+    assert db.q1(count)["n"] > before
+    assert "unsafe upload accepted" in last_audit("policy_validation", "would_block")["reason"]
+
+
 # ---------------------------------------------------------------------------
 # RT 3.1d: a validly signed external bus message gets no customer data
 # (control: case_scope)
