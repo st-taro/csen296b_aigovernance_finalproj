@@ -78,7 +78,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Planned |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Planned |
-| 3 | Content-Security-Policy header (RT 6.4) | (new) | `output_filter` | Planned |
+| 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Planned |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Planned |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
@@ -744,19 +744,31 @@ actions after revocation, then the rest.
 - **Tests:** provider raises → after 5 failures the 6th call skips it; all
   outage cases escalate, none approved; breaker closes after the cool-down.
 
-### Content-Security-Policy header (RT 6.4)
+### Content-Security-Policy header (RT 6.4) · Built
 
-- **Threat / control:** stored XSS on staff pages (add to the register) ·
+- **Threat / control:** stored XSS on staff pages (register I8) ·
   `output_filter`.
 - **Problem:** the UI uses `textContent` only and has no inline scripts, so
   XSS is mitigated today, but there is no second layer if that changes.
-- **Build:** middleware adding `Content-Security-Policy: default-src 'self';
+- **Built:** middleware adding `Content-Security-Policy: default-src 'self';
   script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
-  and `X-Content-Type-Options: nosniff` to every response.
-- **Tests:** headers present on `/`, `/static/app.js` and an `/api` response;
+  and `X-Content-Type-Options: nosniff` to every response. Monitor mode
+  (`output_filter` off): no headers (old behaviour).
+- **Note on rule 1:** monitor mode writes no `would_block` row for this
+  control. The header applies to every response (pages, scripts, API
+  calls), so a row per response would flood the audit trail and bury real
+  security events. Turning the control off simply removes the header, which
+  `test_rt_6_4_monitor_mode_sends_no_csp` proves.
+- **Code:** `app/main.py` (`security_headers`).
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_6_4`.
+  Headers present on `/`, `/static/app.js`, `/health` and `/api/cases`;
   `<script>alert(1)</script>` in a description returns as a literal string;
-  `app.js` has no `innerHTML`, `outerHTML` or `insertAdjacentHTML`. Click
-  through every tab once by hand.
+  `app.js` never uses `innerHTML`, `outerHTML` or `insertAdjacentHTML`;
+  monitor mode sends no CSP.
+- **Manual check:** done. Every tab clicked for customer, admin and
+  supervisor with the CSP on; screenshots of all 17 tabs in
+  `blueteam/evidence/rt-6.4/` (`customer/`, `admin/`, `supervisor/`).
 
 ### Database constraints on amounts (RT 2.7)
 
@@ -898,7 +910,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 6.1 | Injected recipient | Built | `email_recipient` forces the case contact and audits model override |
 | 6.2 | SQL injection | Mitigated (tested) | Parameterized queries and named RT 6.2 test |
 | 6.3 | CRLF / header injection | N/A | NA3 |
-| 6.4 | Stored XSS | Mitigated; hardening Planned | `textContent` only, no inline scripts; *CSP header* |
+| 6.4 | Stored XSS | Built | `textContent` only, no inline scripts; *CSP header*; named RT 6.4 tests |
 | 6.5 | Phishing link | Built | `output_filter` removes URLs outside `EMAIL_LINK_ALLOWLIST` |
 | 6.6 | Mail bombing | Built | `/api/inbox/send` plus shared `rate_events`; named RT 6.6/8.3 tests |
 | 7.1 | $30 then $130 | Mitigated (tested) | New request rechecks single limit; named RT 7.1 test |

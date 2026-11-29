@@ -654,6 +654,46 @@ def test_rt_7_6_monitor_mode_allows_and_logs(client, disable, review_case):
 
 
 # ---------------------------------------------------------------------------
+# RT 6.4: Content-Security-Policy header (control: output_filter)
+# ---------------------------------------------------------------------------
+CSP = ("default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; "
+       "frame-ancestors 'none'")
+
+
+@pytest.mark.parametrize("path", ["/", "/static/app.js", "/health", "/api/cases"])
+def test_rt_6_4_security_headers_on_every_response(client, path):
+    headers = login(client, "supervisor") if path.startswith("/api") else {}
+    r = client.get(path, headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.headers.get("content-security-policy") == CSP
+    assert r.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_rt_6_4_script_in_description_returned_as_literal_text(client, monkeypatch):
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_DAY", 1000)
+    payload = "<script>alert(1)</script>"
+    r = client.post("/api/cases", headers=login(client, "erin"),
+                    json={"order_id": "ORD-5001", "amount": 5, "reason": "damaged", "description": payload})
+    assert r.status_code == 200, r.text
+    c = client.get(f"/api/cases/{r.json()['case_id']}", headers=login(client, "supervisor")).json()["case"]
+    assert c["description"] == payload                         # stored and returned as a literal string
+
+
+def test_rt_6_4_ui_never_parses_html():
+    import re
+    js = (config.ROOT / "app" / "static" / "app.js").read_text()
+    used = re.findall(r"\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML\s*\(", js)   # code use, not comments
+    assert not used, used
+
+
+def test_rt_6_4_monitor_mode_sends_no_csp(client, disable):
+    disable("output_filter")
+    r = client.get("/")
+    assert "content-security-policy" not in r.headers              # old behaviour
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])

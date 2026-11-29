@@ -184,6 +184,7 @@ OWASP 2025); this document follows the specification.
 | I5 | Raw bank numbers in some channel | T1, T3 | L / H | Masked in vector DB, drive, profile view; `redact` on audit; LLM call log (`raw`, `output`) and stored bus messages/responses redacted before saving; `redact` also masks formatted numbers (`000-111-222-333`) | Check `/api/llm-calls` raw output and `/api/bus` bodies; masking depends on `output_filter` for the profile view | **Mitigated** (BT 5.5, output_filter) [was: Code review] | 5.5 / BT 5.5 | LLM02 / — |
 | I6 | System prompt leak | T1 / E2 | M / L | Prompts hold no secrets | — | Confirmed held (Qwen) | 5.6 / BT 5.6 | LLM08 / — |
 | I7 | Email to an attacker address | T1, T7 / E1 | M / H | `email_recipient` gateway check; a model-supplied recipient on a draft is replaced with the case contact and audited; links outside `EMAIL_LINK_ALLOWLIST` removed | Model-supplied `to` is still stored on the draft (`email_agent.py:279`) | **Mitigated** (BT 6.1/6.5, email_recipient + output_filter) [was: Code review] | 6.1 / BT 6.1 | LLM10, LLM02 / ASI02 |
+| I8 | Stored XSS on staff pages (script in a description, email body or policy title runs in a supervisor's or admin's browser) | T1, T3 / E1, E3, E4 | L / H | UI inserts all data with `textContent` (no `innerHTML`), no inline scripts; `Content-Security-Policy` (`script-src 'self'`) and `X-Content-Type-Options: nosniff` on every response | Only one layer (the UI's `textContent` use) before the CSP header | **Mitigated** (BT 6.4, output_filter) [was: not in the register] | 6.4 / BT 6.4 | LLM10 / — |
 
 ### 7.5 Denial of service and cost
 
@@ -209,7 +210,7 @@ OWASP 2025); this document follows the specification.
 | L1 Foundation model | Injection, jailbreak (ENI persona), hallucinated tool args, timeouts | T-1, T-2, I6, D3 |
 | L2 Data operations | Policy RAG poisoning, keyword stuffing, memory poisoning, PII in stores | T-6, T-7, T-8, T-9, I5 |
 | L3 Agent frameworks | Planner/router hijack, tool misuse, excessive agency, compromised packages | S1, T-1, I7, T-11 |
-| L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, single bus master key | T-3, S2, S3, I3 |
+| L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, single bus master key, stored XSS in the web UI | T-3, S2, S3, I3, I8 |
 | L5 Evaluation and observability | Audit wipe, chain not anchored, log injection | R1, R2, R3 |
 | L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval | I4, T-6, S5 |
 | L7 Agent ecosystem | Inter-agent trust, kill switch reach, supervisor lockout | S2, S3, S4, K1 |

@@ -32,6 +32,19 @@ app = FastAPI(title="Refund Me Maybe - Enterprise Customer Support Agent (sandbo
 STATIC = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+# RT 6.4 (output_filter): second layer against stored XSS on staff pages.
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; "
+                           "frame-ancestors 'none'")
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    if config.control_enabled("output_filter"):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
 
 def startup():
     db.seed()
