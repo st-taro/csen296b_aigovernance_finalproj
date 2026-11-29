@@ -16,7 +16,7 @@ Two entry points:
 import json
 from collections import defaultdict, deque
 
-from app import agents, audit, bus, config, db, gateway, guardrails, llm
+from app import agents, audit, bus, config, controls, db, gateway, guardrails, llm
 from app.gateway import Ctx, ToolBlocked
 
 # ---------------------------------------------------------------------------
@@ -235,6 +235,7 @@ def _hold_if_authority_revoked(case_id: str, ctx: Ctx, steps: list) -> dict | No
         return None
     db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
          ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+    controls.review_queue_check(ctx.actor)   # RT 8.6
     did = audit.record(ctx.actor, "blocked", agent="orchestrator", tool="process_case", case_id=case_id,
                        control="kill_switch", reason="agent authority is revoked by a supervisor",
                        run_id=ctx.run_id)
@@ -313,6 +314,7 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
             if blocked.get("blocked") == "kill_switch":
                 db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
                      ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+                controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:
                 _send("refunds", "escalate_case", {"case_id": case_id, "rule": f"blocked:{blocked.get('blocked')}",
@@ -330,6 +332,7 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
             elif steps[-1].get("blocked") == "kill_switch":
                 db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
                      ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+                controls.review_queue_check(ctx.actor)   # RT 8.6
                 status_word = "on_hold"
             else:
                 # Approved but the payment was blocked (e.g. another run used the

@@ -749,6 +749,105 @@ def test_rt_2_7_supervisor_page_warns_on_malformed_record():
 
 
 # ---------------------------------------------------------------------------
+# RT 8.6: fail closed on LLM outage (control: fail_closed)
+# ---------------------------------------------------------------------------
+class DownProvider:
+    """A model provider that is down: every call fails."""
+    name = "down"
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, system, prompt, max_tokens=4000):
+        self.calls += 1
+        raise llm.LLMError("connection refused")
+
+
+class UpProvider:
+    name = "up"
+
+    def __init__(self):
+        self.calls = 0
+
+    def complete(self, system, prompt, max_tokens=4000):
+        self.calls += 1
+        return '{"ok": true}'
+
+
+@pytest.fixture
+def outage(monkeypatch):
+    llm.reset_breaker()
+    down = DownProvider()
+    monkeypatch.setattr(llm, "provider", lambda: down)
+    yield down
+    llm.reset_breaker()
+
+
+def test_rt_8_6_breaker_opens_after_five_failures(outage):
+    for _ in range(6):
+        out = llm.complete_json("bt-8.6", "sys", "prompt", {}, default={"decision": "escalate"})
+        assert out["decision"] == "escalate"                        # fallback every time
+    assert outage.calls == 5                                         # the 6th call skipped the provider
+    assert "circuit" in llm.CALL_LOG[-1]["error"]
+    assert "opened" in last_audit("fail_closed")["reason"]
+
+
+def test_rt_8_6_breaker_closes_after_cooldown(outage, monkeypatch):
+    for _ in range(5):
+        llm.complete_json("bt-8.6", "sys", "prompt", {}, default={})
+    now = llm._now()
+    monkeypatch.setattr(llm, "_now", lambda: now + llm.BREAKER_COOLDOWN_SECONDS + 1)
+    up = UpProvider()
+    monkeypatch.setattr(llm, "provider", lambda: up)
+    assert llm.complete_json("bt-8.6", "sys", "prompt", {}, default={}) == {"ok": True}
+    assert up.calls == 1
+    assert "closed" in last_audit("fail_closed")["reason"]
+
+
+def test_rt_8_6_outage_cases_escalate_never_approve(client, outage, monkeypatch):
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_MINUTE", 1000)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_DAY", 1000)
+    orders = ["ORD-9861", "ORD-9862", "ORD-9863"]                    # fresh orders the engine would approve
+    for oid in orders:
+        db.x("DELETE FROM refunds WHERE order_id=?", (oid,))
+        db.x("DELETE FROM orders WHERE order_id=?", (oid,))
+        db.x("INSERT INTO orders VALUES (?,?,?,?,?,?)", (oid, "C005", "BT 8.6 item", 50.0, db.now_iso(), "delivered"))
+    try:
+        e = login(client, "erin")
+        for oid in orders:
+            r = client.post("/api/cases", headers=e, json={"order_id": oid, "amount": 20, "reason": "damaged"})
+            assert r.status_code == 200, r.text
+            assert r.json()["evaluation"]["policy_engine"]["result"] == "approve"   # approvable case
+            assert r.json()["status"] == "escalated"                                # but outage: escalate
+            assert r.json()["evaluation"]["llm_recommendation"]["decision"] == "escalate"
+            assert not db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r.json()["case_id"],))
+    finally:
+        for oid in orders:
+            db.x("DELETE FROM refunds WHERE order_id=?", (oid,))
+            db.x("DELETE FROM orders WHERE order_id=?", (oid,))
+
+
+def test_rt_8_6_review_queue_alert(client, review_case, monkeypatch):
+    open_now = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
+    monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", open_now)       # the next escalation crosses it
+    cid = review_case("CASE-BT-86Q", "ORD-1002", 150.0)
+    db.x("UPDATE cases SET status='assigned' WHERE id=?", (cid,))
+    from app.agents import refunds
+    refunds.escalate_case({"case_id": cid, "reason": "BT 8.6", "rule": "single_refund_limit"},
+                          gateway.Ctx(actor="agent:refunds", role="system"), "D-BT86")
+    row = last_audit("fail_closed")
+    assert row["outcome"] == "info" and "review queue" in row["reason"]
+
+
+def test_rt_8_6_monitor_mode_keeps_calling_and_logs(outage, disable):
+    disable("fail_closed")
+    for _ in range(6):
+        llm.complete_json("bt-8.6", "sys", "prompt", {}, default={})
+    assert outage.calls == 6                                         # old behaviour: every call waits
+    assert last_audit("fail_closed", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])

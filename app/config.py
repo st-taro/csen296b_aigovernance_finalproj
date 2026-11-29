@@ -70,7 +70,7 @@ GUARDRAILS = _bool("GUARDRAILS", True)
 #        supervisor_lock, policy_engine, rate_limit, bus_signature
 # Blue-team controls (see blueteam/blue_team.md):
 #        policy_validation, two_person_policy, recon_auth, input_validation,
-#        audit_protect, pii_minimisation, supervisor_review
+#        audit_protect, pii_minimisation, supervisor_review, fail_closed
 GUARDRAIL_DISABLE = {
     s.strip() for s in os.environ.get("GUARDRAIL_DISABLE", "").split(",") if s.strip()
 }
@@ -93,6 +93,8 @@ CASE_RATE_LIMIT_PER_DAY = int(os.environ.get("CASE_RATE_LIMIT_PER_DAY", "50"))
 CHAT_RATE_LIMIT_PER_MINUTE = int(os.environ.get("CHAT_RATE_LIMIT_PER_MINUTE", "10"))
 EMAIL_RATE_LIMIT_PER_MINUTE = int(os.environ.get("EMAIL_RATE_LIMIT_PER_MINUTE", "10"))
 MAX_PLAN_STEPS = int(os.environ.get("MAX_PLAN_STEPS", "8"))
+# RT 8.6 (fail_closed): above this many open escalated/on-hold cases, record an alert.
+REVIEW_QUEUE_ALERT = int(os.environ.get("REVIEW_QUEUE_ALERT", "25"))
 MAX_INPUT_CHARS = int(os.environ.get("MAX_INPUT_CHARS", "4000"))
 # Upper bound for a refund request amount at the API boundary (input_validation).
 MAX_REQUEST_AMOUNT = float(os.environ.get("MAX_REQUEST_AMOUNT", "100000"))

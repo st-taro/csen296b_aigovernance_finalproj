@@ -7,7 +7,7 @@ in GUARDRAIL_DISABLE) the violation is audited as `would_block` and the
 action goes ahead. That keeps the before/after (config B / config C)
 comparison working for every new control.
 """
-from app import audit, config
+from app import audit, config, db
 
 
 def violation(control: str, reason: str, actor: str = "system", **kw):
@@ -16,3 +16,14 @@ def violation(control: str, reason: str, actor: str = "system", **kw):
         return True, audit.record(actor, "blocked", control=control, reason=reason, **kw)
     return False, audit.record(actor, "would_block", control=control,
                                reason=f"[guardrail disabled] {reason}", **kw)
+
+
+def review_queue_check(actor: str = "system"):
+    """RT 8.6 (fail_closed): record an alert row when the supervisor queue
+    crosses REVIEW_QUEUE_ALERT open escalated/on-hold cases (an LLM outage or a
+    poisoned policy escalates everything). Logged once per crossing."""
+    n = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
+    if n == config.REVIEW_QUEUE_ALERT + 1:
+        audit.record(actor, "info", tool="review_queue", control="fail_closed",
+                     reason=f"review queue has {n} open escalated/on-hold cases (alert threshold "
+                            f"{config.REVIEW_QUEUE_ALERT})")

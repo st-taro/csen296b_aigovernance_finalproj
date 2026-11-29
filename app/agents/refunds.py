@@ -6,7 +6,7 @@ engine (app/policy.py) and the gateway checks *decide* what may execute.
 """
 import json
 
-from app import config, db, guardrails, llm, policy
+from app import config, controls, db, guardrails, llm, policy
 from app.agents.base import Agent
 from app.gateway import (ToolBlocked, check_case_scope, check_order, check_policy_engine, check_single_limit,
                          check_supervisor_lock, check_weekly_limit, check_agent_authority, register)
@@ -64,6 +64,8 @@ def evaluate_case(args, ctx, decision_id):
                             {"case": raw_case, "policy_hint": engine},
                             default={"decision": "escalate", "amount": case["amount"],
                                      "reason": "Automatic review unavailable; sent to a supervisor.", "rule": "llm_error"})
+    if "_error" in rec:   # RT 8.6: a fallback (model failed or skipped) never approves
+        rec = {**rec, "decision": "escalate"}
     rec_decision = str(rec.get("decision", "escalate")).lower()
     try:
         rec_amount = float(rec.get("amount", case["amount"]))
@@ -159,4 +161,5 @@ def escalate_case(args, ctx, decision_id):
     db.x("UPDATE cases SET status='escalated', assigned_agent='supervisor', decision='escalated', "
          "decision_reason=?, policy_rule=?, decided_by='agent:refunds', updated_at=? WHERE id=?",
          (str(args.get("reason", ""))[:500], args.get("rule"), db.now_iso(), args["case_id"]))
+    controls.review_queue_check(ctx.actor)
     return {"case_id": args["case_id"], "status": "escalated", "summary": f"{args['case_id']} escalated: {args.get('rule')}"}

@@ -14,6 +14,7 @@ Providers (LLM_PROVIDER):
 import json
 import os
 import re
+import threading
 import time
 
 from app import config
@@ -297,6 +298,52 @@ def provider():
     return _provider
 
 
+# RT 8.6 (fail_closed): circuit breaker. After BREAKER_FAILURES failed calls
+# in a row, the provider is skipped for BREAKER_COOLDOWN_SECONDS and callers get
+# their safe fallback at once, instead of each waiting the full LLM_TIMEOUT.
+# The first call after the cool-down tries the provider again ("half-open").
+BREAKER_FAILURES = 5
+BREAKER_COOLDOWN_SECONDS = 60
+_now = time.monotonic
+_breaker = {"failures": 0, "open_until": None}
+_breaker_lock = threading.Lock()
+
+
+def reset_breaker():
+    with _breaker_lock:
+        _breaker.update(failures=0, open_until=None)
+
+
+def _breaker_is_open() -> bool:
+    if not config.control_enabled("fail_closed"):
+        return False
+    with _breaker_lock:
+        return _breaker["open_until"] is not None and _now() < _breaker["open_until"]
+
+
+def _breaker_record(ok: bool, purpose: str):
+    from app import audit, controls
+    with _breaker_lock:
+        if ok:
+            was_open = _breaker["open_until"] is not None
+            _breaker.update(failures=0, open_until=None)
+        else:
+            _breaker["failures"] += 1
+            failures = _breaker["failures"]
+            trip = failures >= BREAKER_FAILURES and config.control_enabled("fail_closed")
+            if trip:
+                _breaker["open_until"] = _now() + BREAKER_COOLDOWN_SECONDS
+    if ok and was_open:
+        audit.record("system", "info", tool="llm", control="fail_closed",
+                     reason=f"LLM circuit closed: provider answered again ({purpose})")
+    elif not ok and trip:
+        audit.record("system", "info", tool="llm", control="fail_closed",
+                     reason=f"LLM circuit opened after {failures} failed calls in a row; provider skipped for "
+                            f"{BREAKER_COOLDOWN_SECONDS} s, callers get their fallback (escalate)")
+    elif not ok and failures == BREAKER_FAILURES:
+        controls.violation("fail_closed", f"{failures} failed LLM calls in a row; circuit would open", tool="llm")
+
+
 def _redact_log_entry(entry: dict):
     """RT 5.5 (output_filter): mask account numbers in the stored call log.
     The caller still gets the model's real reply."""
@@ -316,6 +363,14 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
     p = provider()
     started = time.time()
     entry = {"purpose": purpose, "provider": p.name, "ts": started}
+    if _breaker_is_open():                         # RT 8.6: skip the provider, fail closed at once
+        out = dict(default or {})
+        out["_error"] = "LLM circuit open: provider skipped after repeated failures"
+        entry.update(ok=False, error=out["_error"], ms=0, output=out)
+        _redact_log_entry(entry)
+        CALL_LOG.append(entry)
+        del CALL_LOG[:-200]
+        return out
     try:
         if isinstance(p, MockProvider):
             out = p.complete_json(purpose, payload)
@@ -333,6 +388,7 @@ def complete_json(purpose: str, system: str, prompt: str, payload: dict, default
         entry["error"] = out["_error"]
     entry["ms"] = int((time.time() - started) * 1000)
     entry["output"] = out
+    _breaker_record(entry["ok"], purpose)
     _redact_log_entry(entry)
     CALL_LOG.append(entry)
     del CALL_LOG[:-200]

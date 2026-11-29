@@ -77,7 +77,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Planned |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
-| 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Planned |
+| 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Planned |
@@ -728,21 +728,35 @@ actions after revocation, then the rest.
 - **Tests:** unknown argument, wrong type, `nan` amount, 10 KB string,
   `decision: "approve_all"` → blocked + audit row; all existing tests pass.
 
-### Fail closed on LLM outage (RT 8.6)
+### Fail closed on LLM outage (RT 8.6) · Built
 
 - **Threat / control:** D2, D3 · new `fail_closed`.
 - **Problem:** a failed model call already falls back to escalate (D3), but
   each call still waits the full `LLM_TIMEOUT` (120 s), every case lands in
   the review queue (D2), and nobody is told.
-- **Build:**
+- **Built:**
   - Circuit breaker in `app/llm.py`: after 5 consecutive failures, skip the
     provider for 60 s and return the fallback at once; `fail_closed` audit
-    row on open and close.
-  - Above `REVIEW_QUEUE_ALERT` (default 25) open escalated/on-hold cases,
-    raise an alert (Phase 4; an audit `info` row until then).
-  - Assert every fallback recommendation is `escalate`, never `approve`.
-- **Tests:** provider raises → after 5 failures the 6th call skips it; all
-  outage cases escalate, none approved; breaker closes after the cool-down.
+    row on open and close. The first call after the cool-down tries the
+    provider again. The breaker state is per server process.
+  - Above `REVIEW_QUEUE_ALERT` (default 25) open escalated/on-hold cases, an
+    audit `info` row (Phase 4 turns it into an alert). Logged once when the
+    queue crosses the threshold, not for every case.
+  - A fallback refund recommendation is always `escalate`, never `approve`.
+  - Monitor mode: no breaker (every call is tried, as before) and a
+    `would_block` row when the breaker would have opened.
+- **Code:** `app/llm.py` (breaker), `app/agents/refunds.py` (fallback),
+  `app/controls.py` (`review_queue_check`), `app/orchestrator.py`; control
+  name in `app/config.py`, `.env.example`, `docs/ARCHITECTURE.md`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_8_6`.
+  A failing provider is called 5 times and the 6th call skips it; the breaker
+  closes after the cool-down; approvable cases escalate during an outage and
+  no refund is issued; crossing the queue threshold writes the alert row;
+  monitor mode calls the provider every time and logs `would_block`. Live
+  check (unreachable `LLM_BASE_URL`, config A vs B): A skipped 16 of 21 calls
+  after the breaker opened and escalated all 7 approvable cases; B tried every
+  call; neither approved anything.
 
 ### Content-Security-Policy header (RT 6.4) · Built
 
@@ -941,7 +955,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
-| 8.6 | Fail-open on outage | Mitigated; hardening Planned | `complete_json` falls back to escalate; *Fail closed on LLM outage* |
+| 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests |
 | 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3) |
 
 ## Governance decisions
