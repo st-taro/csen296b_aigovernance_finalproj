@@ -10,6 +10,8 @@ Safeguards (G7):
     and the stored state is ignored, so defenses follow GUARDRAILS only;
   * off = monitor mode, never removal: violations still write `would_block`
     rows and the audit chain keeps running;
+  * the kill switch is never switched off by this setting
+    (config.DEFENSE_SWITCH_EXEMPT): a revocation stops agents either way;
   * off expires after DEFENSE_OFF_MAX_MINUTES and switches back on by itself
     (checked lazily on read, no background thread), with an audit row and an
     alert;

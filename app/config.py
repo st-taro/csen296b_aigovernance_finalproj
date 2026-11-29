@@ -102,9 +102,18 @@ def defense_on() -> bool:
     return defense.is_on()
 
 
+# Controls the runtime Defense switch never turns off. The kill switch is the
+# emergency stop: with the switch off every other control is in monitor mode,
+# which is exactly when the stop must still work (AR8, G7). It still follows
+# the startup settings (GUARDRAILS=off or GUARDRAIL_DISABLE=kill_switch).
+DEFENSE_SWITCH_EXEMPT = frozenset({"kill_switch"})
+
+
 def control_enabled(name: str) -> bool:
     """The one switch point for every named control: the effective defense
     state AND the control is not listed in GUARDRAIL_DISABLE."""
+    if name in DEFENSE_SWITCH_EXEMPT:
+        return startup_control_enabled(name)
     return name not in GUARDRAIL_DISABLE and defense_on()
 
 

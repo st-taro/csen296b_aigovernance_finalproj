@@ -627,9 +627,6 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
                                       case_id=case_id, run_id=ctx.run_id,
                                       reason=f"approve; engine={engine['result']} ({engine['rule']}): {engine['reason']}; "
                                              f"override={'yes' if body.override else 'no'}; note: {note}")
-            if engine["result"] == "deny":   # Phase 4: a human approved what the engine denied (S5, K3)
-                alerts.raise_alert("supervisor_override", f"{ctx.actor} approved {case_id} although the policy "
-                                   f"engine said deny ({engine['rule']}); note: {note[:200]}", review_did, ctx.actor)
         if body.action in ("approve", "deny"):
             reason = note or ("Approved by a supervisor." if body.action == "approve" else "Denied by a supervisor.")
             orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,
@@ -647,6 +644,11 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
                     # the approval note, and don't lock the case half-decided.
                     _undo_supervisor_decision(c, ctx, steps[-1], "the refund payment")
                 word = "approved"
+                if engine["result"] == "deny":   # Phase 4: a human approved what the engine denied (S5, K3)
+                    # Raised only once the refund was paid: a rolled-back approval
+                    # (409) must not leave an alert saying it was approved.
+                    alerts.raise_alert("supervisor_override", f"{ctx.actor} approved {case_id} although the policy "
+                                       f"engine said deny ({engine['rule']}); note: {note[:200]}", review_did, ctx.actor)
             orchestrator._email(case_id, "decision", ctx, steps, "notify", decision=word,
                                 reason=reason, amount=c["amount"])
         else:
@@ -824,6 +826,9 @@ def reset_sandbox(user: User = Depends(require("admin"))):
     # switched off at runtime the audit log (and the switch's own rows) are still kept.
     protect = config.control_enabled("audit_protect") or config.startup_control_enabled("audit_protect")
     defense_before = defense.state()
+    # The kill switch belongs to supervisors: re-seeding must not quietly hand
+    # agent authority back. A revocation (web or break-glass) survives the reset.
+    authority_before = db.get_state("agent_authority") or {}
     rows_before = db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"]
     vectorstore.wipe()
     shutil.rmtree(config.DRIVE_DIR, ignore_errors=True)
@@ -841,6 +846,12 @@ def reset_sandbox(user: User = Depends(require("admin"))):
                                  actor, tool="reset_sandbox")[1]
         note = "sandbox re-seeded; the audit log was erased (audit_protect is off); sign in again"
     defense.restore_default(actor, defense_before)    # the "defense" row was dropped: GUARDRAILS default again
+    if authority_before.get("revoked"):
+        db.set_state("agent_authority", authority_before)
+        audit.record(actor, "info", tool="reset_sandbox", control="kill_switch",
+                     reason=f"agent authority stays REVOKED after the reset (revoked by {authority_before.get('by')} "
+                            f"at {authority_before.get('at')}); only a supervisor or break-glass can restore it")
+        note += "; agent authority is still revoked"
     return {"ok": True, "decision_id": did, "note": note}
 
 

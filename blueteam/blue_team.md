@@ -1156,7 +1156,10 @@ actions after revocation, then the rest.
   - **Monitor, not removal:** off = monitor mode. Violations still write
     `would_block` rows and the audit chain keeps running.
   - **Not affected:** sign-in, role checks (`require()`), the kill switch
-    endpoint and this endpoint; they are not named controls. Evidence is
+    endpoint and this endpoint; they are not named controls. The kill switch
+    itself (`kill_switch`) is also exempt (`config.DEFENSE_SWITCH_EXEMPT`): a
+    revocation still stops agents while defenses are off. Only the startup
+    settings (`GUARDRAILS=off`, `GUARDRAIL_DISABLE=kill_switch`) turn it off. Evidence is
     protected too: the `defense_toggle` alert is raised even while defenses
     are off (only `GUARDRAIL_DISABLE=alerts` silences it), and Reset sandbox
     keeps the audit log and alerts if either the startup config or the
@@ -1205,7 +1208,8 @@ actions after revocation, then the rest.
 
 ## Review fixes (Phase 1-3)
 
-A full read of the Phase 1-3 code found bugs in built items. Each fix has a
+A full read of the Phase 1-3 code found bugs in built items; a second read
+after Phase 4 found three more ("round 2", tests `-k review2`). Each fix has a
 test in `tests/test_blue_team.py` (`-k review`) that failed on the code
 before the fix (21 of 24 failed; the other 3 check that allowed behaviour
 still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
@@ -1223,6 +1227,9 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Hardened policy uploads (RT 4.4) | Pasted policy text had no size limit (only files did). | Same `POLICY_MAX_TEXT_CHARS` cap → 400. |
 | Email recipient (RT 6.1), rule 1 | Monitor mode still forced the case contact, so "off" did not restore the old behaviour. | Monitor mode keeps the model's recipient and logs `would_block`. |
 | Keyword-stuffed chunks (RT 7.4) | Typo `[A-ZaZ0-9]` in the word pattern. | Fixed. |
+| Defense on/off switch (G7, AR8), round 2 | The switch put `kill_switch` in monitor mode with every other control: with defenses off, a revoked agent still paid a refund, although AR8 lists the kill switch as unaffected. | `kill_switch` follows only the startup settings, never the runtime switch (`DEFENSE_SWITCH_EXEMPT`). |
+| Keep the kill switch reachable (RT 8.2) + Reset sandbox, round 2 | Reset re-seeded `agent_authority` as not revoked: an admin could undo a supervisor's or break-glass revocation with no alert or audit row. | A revocation survives the reset, with a `kill_switch` audit row. |
+| Alerts (Phase 4) + supervisor rollback, round 2 | The `supervisor_override` alert was raised before the payment, so a rolled-back approval (409) left an alert saying it was approved. | Raised only after the refund is paid. |
 
 ## Coverage
 

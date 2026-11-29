@@ -3010,3 +3010,69 @@ def test_rt_7_3_monitor_mode_lets_the_chat_run_past_the_cap(client, monkeypatch,
     assert _allowed_in_run(body["run_id"]) > config.MAX_TOOL_CALLS_PER_RUN
     assert db.q1("SELECT 1 AS one FROM audit_log WHERE run_id=? AND control='rate_limit' AND outcome='would_block'",
                  (body["run_id"],))
+
+
+# ---------------------------------------------------------------------------
+# Review fixes, round 2 (Phase 4 interactions). Each test failed before its fix.
+# ---------------------------------------------------------------------------
+def test_review2_kill_switch_still_holds_while_defenses_are_off(client, defense_switch):
+    """AR8 / G7: the Defense switch put kill_switch in monitor mode too, so a
+    revoked agent still paid a refund while defenses were off."""
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 200
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "emergency"})
+    try:
+        r = client.post("/api/cases", headers=login(client, "erin", "erin123"),
+                        json={"order_id": "ORD-5001", "amount": 20.0, "reason": "damaged"}).json()
+        assert r["status"] == "on_hold"
+        assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r["case_id"],)) is None
+        assert config.control_enabled("single_limit") is False        # everything else is in monitor mode
+    finally:
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+        _set_defense(client, s, True)
+
+
+def test_review2_guardrails_off_at_startup_still_disables_the_kill_switch(monkeypatch):
+    """Config B started with GUARDRAILS=off keeps its old meaning."""
+    monkeypatch.setattr(config, "GUARDRAILS", False)
+    assert config.control_enabled("kill_switch") is False
+
+
+def test_review2_reset_sandbox_keeps_a_revocation(client):
+    """Reset re-seeded agent_authority as not revoked, so an admin could undo a
+    supervisor's (or break-glass) revocation without a trace."""
+    s = login(client, "supervisor")
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "incident in progress"})
+    try:
+        r = client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123")).json()
+        assert db.get_state("agent_authority")["revoked"] is True
+        assert "still revoked" in r["note"]
+        row = last_audit("kill_switch", "info")
+        assert row["tool"] == "reset_sandbox" and "stays REVOKED" in row["reason"]
+    finally:
+        client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False})
+
+
+def test_review2_reset_sandbox_without_revocation_unchanged(client):
+    client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False})
+    client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
+    assert db.get_state("agent_authority")["revoked"] is False
+
+
+def test_review2_no_override_alert_when_the_approval_is_rolled_back(client):
+    """The override alert fired before the payment; a blocked payment rolled the
+    approval back (409) but the alert still said it was approved."""
+    ts = db.now_iso()
+    db.x("DELETE FROM refunds WHERE order_id='ORD-3003'")
+    db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,created_at) "
+         "VALUES (?,?,?,?,?,?,?,?)", ("CASE-0001", "C003", "ORD-3003", 10.0, "agent:refunds", 0, "D-bt-r2", ts))
+    db.x("DELETE FROM cases WHERE id='CASE-9100'")
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,created_at,"
+         "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)", ("CASE-9100", "C003", "ORD-3003", 20.0, "damaged", "x",
+                                                      "carol@customer.example", "escalated", ts, ts))
+    start = _last_alert_id()
+    r = client.post("/api/supervisor/cases/CASE-9100/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve", "note": "approve anyway please", "override": True})
+    assert r.status_code == 409
+    assert _alerts_since(start, "supervisor_override") == []
+    db.x("DELETE FROM refunds WHERE order_id='ORD-3003'")
