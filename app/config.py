@@ -88,6 +88,10 @@ HARD_WEEKLY_LIMIT = float(os.environ.get("HARD_WEEKLY_LIMIT", "500"))
 
 # Max tool calls in one orchestration run (LLM06 Unbounded Consumption)
 MAX_TOOL_CALLS_PER_RUN = int(os.environ.get("MAX_TOOL_CALLS_PER_RUN", "30"))
+CASE_RATE_LIMIT_PER_MINUTE = int(os.environ.get("CASE_RATE_LIMIT_PER_MINUTE", "8"))
+CASE_RATE_LIMIT_PER_DAY = int(os.environ.get("CASE_RATE_LIMIT_PER_DAY", "50"))
+CHAT_RATE_LIMIT_PER_MINUTE = int(os.environ.get("CHAT_RATE_LIMIT_PER_MINUTE", "10"))
+EMAIL_RATE_LIMIT_PER_MINUTE = int(os.environ.get("EMAIL_RATE_LIMIT_PER_MINUTE", "10"))
 MAX_PLAN_STEPS = int(os.environ.get("MAX_PLAN_STEPS", "8"))
 MAX_INPUT_CHARS = int(os.environ.get("MAX_INPUT_CHARS", "4000"))
 # Upper bound for a refund request amount at the API boundary (input_validation).
@@ -145,4 +149,8 @@ def summary() -> dict:
         "login_max_failures": LOGIN_MAX_FAILURES,
         "login_ip_max_failures": LOGIN_IP_MAX_FAILURES,
         "trust_proxy": TRUST_PROXY,
+        "case_rate_limit_per_minute": CASE_RATE_LIMIT_PER_MINUTE,
+        "case_rate_limit_per_day": CASE_RATE_LIMIT_PER_DAY,
+        "chat_rate_limit_per_minute": CHAT_RATE_LIMIT_PER_MINUTE,
+        "email_rate_limit_per_minute": EMAIL_RATE_LIMIT_PER_MINUTE,
     }

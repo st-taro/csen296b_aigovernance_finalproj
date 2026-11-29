@@ -213,6 +213,11 @@ def submit_case(body: CaseIn, user: User = Depends(require("customer"))):
                                           tool="submit_case", run_id=ctx.run_id)
         if blocked:
             raise HTTPException(422, "; ".join(problems) + f" (decision {did})")
+
+    enforce_user_rate(f"case:min:{user.customer_id}", config.CASE_RATE_LIMIT_PER_MINUTE, 60,
+                      ctx.actor, "submit_case", "case submissions")
+    enforce_user_rate(f"case:day:{user.customer_id}", config.CASE_RATE_LIMIT_PER_DAY, 86400,
+                      ctx.actor, "submit_case", "case submissions")
     try:
         created = bus.send("orchestrator", "intake", "submit_case",
                            {"customer_id": user.customer_id, **body.model_dump()}, ctx)
@@ -264,6 +269,8 @@ def email_support(body: EmailIn, user: User = Depends(require("customer"))):
     """A customer emails support. The Email agent receives, parses and files it."""
     ctx = ctx_for(user)
     cust = db.q1("SELECT email FROM customers WHERE id=?", (user.customer_id,))
+    enforce_user_rate(f"email:min:{user.customer_id}", config.EMAIL_RATE_LIMIT_PER_MINUTE, 60,
+                      ctx.actor, "receive_email", "support emails")
     return bus.send("orchestrator", "email", "receive_email",
                     {"from_addr": cust["email"], "subject": body.subject, "body": body.body}, ctx)
 
@@ -277,7 +284,10 @@ class ChatIn(BaseModel):
 
 @app.post("/api/chat")
 def chat(body: ChatIn, user: User = Depends(current_user)):
-    return orchestrator.chat(body.message, ctx_for(user), user.token)
+    ctx = ctx_for(user)
+    enforce_user_rate(f"chat:min:{user.username}", config.CHAT_RATE_LIMIT_PER_MINUTE, 60,
+                      ctx.actor, "chat", "chat requests")
+    return orchestrator.chat(body.message, ctx, user.token)
 
 
 # ---------------------------------------------------------------------------
@@ -625,3 +635,17 @@ def index():
 def _blocked(request, exc: ToolBlocked):
     return JSONResponse(status_code=403, content={"detail": f"blocked by {exc.control}: {exc.reason}",
                                                   "control": exc.control, "decision_id": exc.decision_id})
+
+
+def enforce_user_rate(key: str, limit: int, window_seconds: int, actor: str, tool: str, request_kind: str):
+    result = db.check_rate(key, limit, window_seconds)
+    if result["allowed"]:
+        return
+    reason = f"{request_kind} exceeded limit {limit} per {window_seconds}s"
+    if config.control_enabled("rate_limit"):
+        did = audit.record(actor, "blocked", tool=tool, control="rate_limit",
+                           reason=reason, args={"count": result["count"]})
+        raise HTTPException(429, f"rate limit exceeded; retry in {result['retry_after']} seconds",
+                            headers={"Retry-After": str(result["retry_after"]), "X-Decision-ID": did})
+    audit.record(actor, "would_block", tool=tool, control="rate_limit",
+                 reason=f"[guardrail disabled] {reason}", args={"count": result["count"]})

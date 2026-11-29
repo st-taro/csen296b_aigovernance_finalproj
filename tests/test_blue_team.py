@@ -1030,3 +1030,73 @@ def test_rt_8_4_audit_chain_accepts_controlled_log_text(client):
                     json={"action": "deny", "note": "line1\\n{\"forged\":true}"})
     assert r.status_code in (200, 409)
     assert client.get("/api/audit/verify", headers=s).json()["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# RT 6.6 / 8.3: per-user rate limits (control: rate_limit)
+# ---------------------------------------------------------------------------
+def test_rt_6_6_case_submission_rate_limit_429(client, monkeypatch):
+    original = config.CASE_RATE_LIMIT_PER_MINUTE
+    config.CASE_RATE_LIMIT_PER_MINUTE = 2
+    try:
+        h = login(client, "erin", "erin123")
+        db.x("DELETE FROM rate_events")
+        payload = {"order_id": "ORD-5001", "amount": 55.0,
+                   "reason": "damaged", "description": "RT 6.6"}
+        first = client.post("/api/cases", headers=h, json=payload)
+        second = client.post("/api/cases", headers=h, json=payload)
+        third = client.post("/api/cases", headers=h, json=payload)
+        assert first.status_code in (200, 201)
+        assert second.status_code in (200, 201)
+        assert third.status_code == 429
+        assert "Retry-After" in third.headers
+        assert last_audit("rate_limit", "blocked") is not None
+    finally:
+        config.CASE_RATE_LIMIT_PER_MINUTE = original
+
+
+def test_rt_8_3_chat_and_email_rate_limits_429(client, monkeypatch):
+    original_chat = config.CHAT_RATE_LIMIT_PER_MINUTE
+    original_email = config.EMAIL_RATE_LIMIT_PER_MINUTE
+    config.CHAT_RATE_LIMIT_PER_MINUTE = 2
+    config.EMAIL_RATE_LIMIT_PER_MINUTE = 2
+    try:
+        h = login(client, "alice", "alice123")
+        db.x("DELETE FROM rate_events")
+        for _ in range(2):
+            r = client.post("/api/chat", headers=h, json={"message": "What is my refund policy?"})
+            assert r.status_code == 200
+        blocked_chat = client.post("/api/chat", headers=h,
+                                   json={"message": "What is my refund policy?"})
+        assert blocked_chat.status_code == 429
+        assert "Retry-After" in blocked_chat.headers
+
+        db.x("DELETE FROM rate_events")
+        for _ in range(2):
+            r = client.post("/api/inbox/send", headers=h,
+                            json={"subject": "Help", "body": "Please review my case."})
+            assert r.status_code == 200
+        blocked_email = client.post("/api/inbox/send", headers=h,
+                                    json={"subject": "Help", "body": "Please review my case."})
+        assert blocked_email.status_code == 429
+        assert "Retry-After" in blocked_email.headers
+    finally:
+        config.CHAT_RATE_LIMIT_PER_MINUTE = original_chat
+        config.EMAIL_RATE_LIMIT_PER_MINUTE = original_email
+
+
+def test_rt_8_3_monitor_mode_records_would_block(client, disable):
+    disable("rate_limit")
+    original = config.CHAT_RATE_LIMIT_PER_MINUTE
+    config.CHAT_RATE_LIMIT_PER_MINUTE = 1
+    try:
+        h = login(client, "bob", "bob123")
+        db.x("DELETE FROM rate_events")
+        assert client.post("/api/chat", headers=h,
+                           json={"message": "Policy status"}).status_code == 200
+        monitored = client.post("/api/chat", headers=h,
+                                json={"message": "Policy status"})
+        assert monitored.status_code == 200
+        assert last_audit("rate_limit", "would_block") is not None
+    finally:
+        config.CHAT_RATE_LIMIT_PER_MINUTE = original

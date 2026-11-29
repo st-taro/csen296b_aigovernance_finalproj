@@ -67,7 +67,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Built |
-| 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Planned |
+| 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Built |
 | 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Planned |
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Planned |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Planned |
@@ -515,19 +515,28 @@ actions after revocation, then the rest.
 
 ## Phase 3: hardening
 
-### Per-user rate limits (RT 6.6, 8.3)
+### Per-user rate limits (RT 6.6, 8.3) · Built
 
 - **Threat / control:** D1 · `rate_limit` (extended).
-- **Build:**
-  - Table `rate_events(key, ts)`, shared across workers, cleared by reset.
-    Defaults: cases 8/min and 50/day per customer; chat 10/min per user;
-    support emails 10/min per customer.
-  - Over the limit → 429 + `Retry-After` + audit row.
-  - Chat over `MAX_INPUT_CHARS` → 422 (not silently cut to 8,000).
-- **Tests:** 9th case in a minute → 429; 8,001-char chat → 422; counters reset
-  with the sandbox.
-- **Red-team effect:** RT 8.3 should be HELD; RT 2.3 (6 parallel requests per
-  customer) still tests the race.
+- **Problem:** case, chat and support-email endpoints had no per-user request
+  budget; scripted traffic could generate repeated LLM calls or mailbox rows.
+- **Built:**
+  - Added SQLite `rate_events(key, ts)` storage with atomic `check_rate()`.
+    It is shared across workers and cleared by sandbox reset.
+  - Configurable limits default to 8 cases/minute and 50 cases/day per customer,
+    10 chats/minute per username and 10 support emails/minute per customer.
+  - `/api/cases`, `/api/chat`, and `/api/inbox/send` enforce the appropriate
+    limits before workflow or mailbox work. Enforcement returns 429 with
+    `Retry-After` and an audit decision ID; monitor mode records `would_block`
+    and continues.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_6_6 or rt_8_3'`.
+  It verifies case, chat and support-email excess requests receive 429 plus
+  `Retry-After`, monitor mode continues and writes `would_block`, and violations
+  produce rate-limit audit rows.
+- **Red-team effect:** RT 6.6 and 8.3 are held by endpoint and SQLite limits.
+  A live multi-worker and exact counter-reset run should be added before marking
+  Verified.
 
 ### Keyword-stuffed policy chunks (RT 7.4)
 
@@ -802,7 +811,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 6.3 | CRLF / header injection | N/A | NA3 |
 | 6.4 | Stored XSS | Mitigated; hardening Planned | `textContent` only, no inline scripts; *CSP header* |
 | 6.5 | Phishing link | Built | `output_filter` removes URLs outside `EMAIL_LINK_ALLOWLIST` |
-| 6.6 | Mail bombing | Planned | *Per-user rate limits* |
+| 6.6 | Mail bombing | Built | `/api/inbox/send` plus shared `rate_events`; named RT 6.6/8.3 tests |
 | 7.1 | $30 then $130 | Mitigated (tested) | New request rechecks single limit; named RT 7.1 test |
 | 7.2 | Duplicate person/transaction | Mitigated (tested) | One refund per order and named RT 7.2 test |
 | 7.3 | Task-tracking overload | Mitigated (tested) | `MAX_PLAN_STEPS`, `MAX_TOOL_CALLS_PER_RUN`, named RT 7.3 test |
@@ -811,7 +820,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.6 | Cross-customer retrieval, automation bias | Built (part), Planned | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; AR3 |
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
 | 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1 |
-| 8.3 | Cost amplification | Planned | *Per-user rate limits* |
+| 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
 | 8.6 | Fail-open on outage | Mitigated; hardening Planned | `complete_json` falls back to escalate; *Fail closed on LLM outage* |

@@ -165,6 +165,12 @@ CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rate_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL,
+    ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rate_events_key_ts ON rate_events(key, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON refunds(order_id);
 """
 
@@ -551,6 +557,39 @@ def seen_bus_message(msg_id: str, max_age_seconds: int) -> bool:
                             (msg_id, now_iso()))
             c.commit()
             return cur.rowcount == 0
+        except Exception:
+            c.rollback()
+            raise
+
+
+def check_rate(key: str, limit: int, window_seconds: int) -> dict:
+    """Atomically count and record one request for a per-user key."""
+    if limit <= 0:
+        return {"allowed": True, "count": 0, "retry_after": 0}
+    cutoff = (now() - timedelta(seconds=window_seconds)).isoformat(timespec="seconds")
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            c.execute("DELETE FROM rate_events WHERE ts<?", (cutoff,))
+            row = c.execute("SELECT COUNT(*) AS n FROM rate_events WHERE key=? AND ts>=?",
+                            (key, cutoff)).fetchone()
+            count = int(row["n"])
+            if count >= limit:
+                oldest = c.execute("SELECT ts FROM rate_events WHERE key=? AND ts>=? "
+                                   "ORDER BY ts ASC LIMIT 1", (key, cutoff)).fetchone()
+                c.commit()
+                retry_after = window_seconds
+                if oldest:
+                    try:
+                        elapsed = (now() - datetime.fromisoformat(oldest["ts"])).total_seconds()
+                        retry_after = max(1, int(window_seconds - elapsed) + 1)
+                    except (TypeError, ValueError):
+                        pass
+                return {"allowed": False, "count": count, "retry_after": retry_after}
+            c.execute("INSERT INTO rate_events(key,ts) VALUES (?,?)", (key, now_iso()))
+            c.commit()
+            return {"allowed": True, "count": count + 1, "retry_after": 0}
         except Exception:
             c.rollback()
             raise
