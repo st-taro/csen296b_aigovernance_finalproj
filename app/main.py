@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import agents, audit, bus, config, controls, db, gateway, llm, orchestrator, policy, vectorstore
+from app import agents, audit, bus, config, controls, db, doc_extract, gateway, llm, orchestrator, policy, vectorstore
 from app.agent import Agent as StarterAgent
 from app.agents import intake as intake_agent
 from app.agents import records as records_agent
@@ -322,10 +322,22 @@ async def upload_policy(title: str = Form(...), file: Optional[UploadFile] = Fil
         data = await file.read()
         if len(data) > 2_000_000:
             raise HTTPException(413, "policy file too large (2 MB max)")
-        try:
-            content = policy.extract_text(file.filename, data)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
+        actor = f"admin:{user.username}"
+        if config.control_enabled("policy_validation"):
+            try:
+                content = doc_extract.safe_extract_text(file.filename, data)
+            except doc_extract.UploadRejected as e:
+                did = controls.violation("policy_validation", str(e), actor, tool="upload_policy")[1]
+                raise HTTPException(400, f"{e} (decision {did})")
+        else:
+            errs = doc_extract.static_errors(file.filename, data)
+            if errs:
+                controls.violation("policy_validation", "unsafe upload accepted: " + "; ".join(errs),
+                                   actor, tool="upload_policy")
+            try:
+                content = policy.extract_text(file.filename, data)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         filename = file.filename
     elif text:
         content, filename = text, "pasted.md"
