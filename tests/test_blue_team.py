@@ -688,7 +688,7 @@ def test_rt_6_4_script_in_description_returned_as_literal_text(client, monkeypat
 
 def test_rt_6_4_ui_never_parses_html():
     import re
-    js = (config.ROOT / "app" / "static" / "app.js").read_text()
+    js = (config.ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
     used = re.findall(r"\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML\s*\(", js)   # code use, not comments
     assert not used, used
 
@@ -750,7 +750,7 @@ def test_rt_2_7_old_database_malformed_row_is_safe(client, review_case, amount):
 
 
 def test_rt_2_7_supervisor_page_warns_on_malformed_record():
-    js = (config.ROOT / "app" / "static" / "app.js").read_text()
+    js = (config.ROOT / "app" / "static" / "app.js").read_text(encoding="utf-8")
     assert "malformed_record" in js
 
 
@@ -887,7 +887,9 @@ def test_rt_3_1d_agent_keys_are_independent_and_private():
     keys = {a: bus.sender_key(a) for a in ("orchestrator", "intake", "email", "records", "refunds", "reporting")}
     assert len(set(keys.values())) == 6 and all(len(k) >= 32 for k in keys.values())
     path = config.DATA_DIR / "bus_keys.json"
-    assert path.exists() and stat.S_IMODE(os.stat(path).st_mode) == 0o600   # owner-only file
+    assert path.exists()
+    if os.name != "nt":   # Windows has no Unix permission bits; there the folder's ACL protects the file
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600            # owner-only file
     assert bus.sender_key("attacker") is None                         # unknown senders have no key
 
 
