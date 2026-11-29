@@ -272,13 +272,24 @@ def decide_request(rid: int, decided_by: str, approve: bool, note: str = "") -> 
                              db.now_iso(), rid))
             if cur.rowcount != 1:
                 raise ApprovalError("request was decided by someone else at the same time")
+            superseded = []
+            if approve:
+                # Review F-6: an older pending request must not be approved after
+                # this one and silently roll the live policy back. A rollback is
+                # still possible, through a new request.
+                superseded = [r["id"] for r in c.execute(
+                    "SELECT id FROM policy_requests WHERE status='pending' AND id<?", (rid,)).fetchall()]
+                if superseded:
+                    c.execute(f"UPDATE policy_requests SET status='rejected', decided_by=?, note=?, decided_at=? "
+                              f"WHERE id IN ({','.join('?' * len(superseded))}) AND status='pending'",
+                              (decided_by, f"superseded by request {rid}", db.now_iso(), *superseded))
             c.commit()
         except Exception:
             c.rollback()
             raise
     if approve:
         activate_policy(req["policy_id"])
-    return db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,))
+    return {**db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,)), "superseded": superseded}
 
 
 def list_requests(status: str = None) -> list:

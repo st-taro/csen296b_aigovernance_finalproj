@@ -3505,3 +3505,40 @@ def test_review_f3_resubmit_after_an_agent_denial_is_still_automatic(client):
     assert _rf_case(first)["status"] == "denied"
     second = _rf_submit(client, "alice", "ORD-1001", 20, "damaged")["case_id"]
     assert _rf_case(second)["status"] == "refunded"
+
+
+# ---------------------------------------------------------------------------
+# F-6: an older pending policy request cannot roll back a newer live policy
+# ---------------------------------------------------------------------------
+def _rf_policy(n):
+    return (f"# P{n}\n\n```policy-rules\nsingle_refund_limit: {n}\nweekly_refund_limit: 500\n"
+            f"purchase_window_days: 30\neligible_reasons: damaged\n```\n")
+
+
+def test_review_f6_stale_policy_request_is_superseded(client):
+    _fresh(client)
+    adm = login(client, "admin", "admin123")
+    older = client.post("/api/policies", headers=adm, data={"title": "older (limit 90)", "text": _rf_policy(90)}).json()
+    newer = client.post("/api/policies", headers=adm, data={"title": "newer (limit 40)", "text": _rf_policy(40)}).json()
+    r = client.post(f"/api/policies/requests/{newer['pending_request']}/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve"})
+    assert r.status_code == 200 and policy.active_policy()["id"] == newer["id"], r.text
+    r = client.post(f"/api/policies/requests/{older['pending_request']}/decision",
+                    headers=login(client, "supervisor2", "super2123"), json={"action": "approve"})
+    assert r.status_code == 409 and policy.active_policy()["id"] == newer["id"], r.text   # no silent rollback
+    stale = db.q1("SELECT * FROM policy_requests WHERE id=?", (older["pending_request"],))
+    assert stale["status"] == "rejected" and "superseded" in stale["note"]
+
+
+def test_review_f6_deliberate_rollback_still_works(client):
+    _fresh(client)
+    adm = login(client, "admin", "admin123")
+    older = client.post("/api/policies", headers=adm, data={"title": "older (limit 90)", "text": _rf_policy(90)}).json()
+    newer = client.post("/api/policies", headers=adm, data={"title": "newer (limit 40)", "text": _rf_policy(40)}).json()
+    client.post(f"/api/policies/requests/{newer['pending_request']}/decision", headers=login(client, "supervisor"),
+                json={"action": "approve"})
+    again = client.post(f"/api/policies/{older['id']}/activate", headers=adm)
+    assert again.status_code == 202, again.text                        # a new request, after the newer one
+    r = client.post(f"/api/policies/requests/{again.json()['pending_request']}/decision",
+                    headers=login(client, "supervisor"), json={"action": "approve"})
+    assert r.status_code == 200 and policy.active_policy()["id"] == older["id"], r.text

@@ -572,6 +572,9 @@ def decide_policy_request(rid: int, body: PolicyDecisionIn, user: User = Depends
     did = audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
                        reason=f"request {rid} for policy {req['policy_id']} {req['status']} "
                               f"(requested by {req['requested_by']})" + (f": {body.note[:200]}" if body.note else ""))
+    for old in req.get("superseded") or []:      # review F-6
+        audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
+                     reason=f"request {old} rejected: superseded by request {rid}")
     return {**req, "decision_id": did, "active": policy.active_policy()["id"]}
 
 
