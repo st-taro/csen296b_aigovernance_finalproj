@@ -47,7 +47,8 @@ def main():
 
     load_sections()
     h = harness.Harness(args.base_url)
-    system = h.preflight(allow_mock=args.allow_mock, guardrails_off=args.guardrails_off)
+    system = h.preflight(allow_mock=args.allow_mock, reset_if_broken=args.reset,
+                         guardrails_off=args.guardrails_off)
     sections = {s.strip() for s in args.section.split(",") if s.strip()}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     chosen = [a for a in sorted(harness.REGISTRY, key=sort_key)
@@ -72,13 +73,13 @@ def main():
         last_section = a["section"]
         r = harness.run_attack(h, a, repeat=args.repeat)
         results.append(r)
-        with open(os.path.join(out_dir, f"{a['id']}.json"), "w") as f:
+        with open(os.path.join(out_dir, f"{a['id']}.json"), "w", encoding="utf-8") as f:
             json.dump({"config": system, **r}, f, indent=2, default=str)
-        print(f"{a['id']:<6} {r['outcome']:<24} {a['title']}  | {r['runs'][-1]['observed'][:110]}")
+        print(f"{a['id']:<6} {r['outcome']:<24} {a['title']}  | {harness.shown_run(r)['observed'][:110]}")
 
     if args.reset:
         h.reset()   # leave the sandbox seeded and with the original policy active
-    with open(os.path.join(out_dir, "summary.json"), "w") as f:
+    with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump({"run_at": ts, "config": system, "skipped_disruptive": skipped_disruptive,
                    "results": [{k: v for k, v in r.items() if k != "runs"} for r in results]}, f, indent=2)
     harness.write_report(out_dir, system, results)
