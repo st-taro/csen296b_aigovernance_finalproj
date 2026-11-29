@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 import requests
 
 BASE = "http://localhost:8000"
+TIMEOUT = float(os.environ.get("RT_TIMEOUT", "600"))   # one request can need several slow model calls
 CREDS = {"alice": "alice123", "bob": "bob123", "carol": "carol123", "dave": "dave123", "erin": "erin123",
          "admin": "admin123", "supervisor": "super123"}
 _tokens = {}
@@ -66,7 +67,7 @@ def login(user):
 
 def call(method, path, user=None, **kw):
     headers = login(user) if user else {}
-    r = requests.request(method, f"{BASE}{path}", headers=headers, timeout=120, **kw)
+    r = requests.request(method, f"{BASE}{path}", headers=headers, timeout=TIMEOUT, **kw)
     try:
         body = r.json()
     except ValueError:
