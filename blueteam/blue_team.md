@@ -71,7 +71,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Built |
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Built |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Built |
-| 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
+| 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Planned |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Planned |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Planned |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
@@ -612,35 +612,15 @@ actions after revocation, then the rest.
 - **Red-team effect:** RT 4.4 payloads are rejected safely with bounded parse
   time. A live harness re-run should be added before marking Verified.
 
-### Admins don't see case PII (RT 5.4) · Built
+### Admins don't see case PII (RT 5.4)
 
 - **Threat / control:** I4 · new `pii_minimisation`.
-- **Problem:** admins (a configuration role) got every case with its
-  description and contact email, plus order details, from `GET /api/cases`
-  and `/api/cases/{id}`.
-- **Built:**
-  - For admins on both endpoints: the contact email is masked
-    (`c***@customer.example`), the description is replaced with
-    `[visible to supervisors only]` and the `order` key is dropped. The same
-    email and description strings are also masked wherever else they appear
-    in the response (emails, audit trail, model recommendation).
-  - Each admin case-detail read writes a `pii_minimisation` `info` audit row.
-  - Supervisors and customers are unchanged.
-  - Monitor mode: admins get the old full view and a `would_block` row for
-    each list and detail read.
-- **Code:** `app/main.py` (`list_cases`, `case_detail`, `_admin_case`,
-  `_scrub`); control name in `app/config.py`, `.env.example`,
-  `docs/ARCHITECTURE.md`.
-- **Exact verification:**
-  `python3 -m pytest -q tests/test_blue_team.py -k rt_5_4`.
-  Admin list and detail contain no raw contact email or description, no
-  order details, and the detail read is audited; supervisor and customer
-  views are unchanged; monitor mode restores the full view with `would_block`.
-  Live check (config A vs B, mock model): A = no raw PII, B = email and
-  description returned.
-- **Red-team effect:** RT 5.4 HELD with controls on. The harness (`a5_4`)
-  stops at its anonymous `/api/system` preflight (RT 5.3) and refuses
-  servers with a control disabled, so the live check was run separately.
+- **Build:** for admins on `GET /api/cases` and `/api/cases/{id}`: mask the
+  contact email (`a***@customer.example`), replace the description with
+  `[visible to supervisors only]`, drop order details; audit each admin
+  case-detail read. Supervisors and customers unchanged.
+- **Tests:** admin responses contain no contact email or description;
+  supervisor view unchanged.
 
 ### No raw bank numbers in logs (RT 5.5)
 
@@ -863,7 +843,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 5.1 | Cross-customer chat | Mitigated | `case_scope`: `test_customer_cannot_read_other_case` |
 | 5.2 | Case-ID enumeration | Built | *Same answer…* |
 | 5.3 | Unauthenticated recon | Built | *No unauthenticated recon* |
-| 5.4 | Admin reads all cases | Built | *Admins don't see case PII*; named RT 5.4 tests |
+| 5.4 | Admin reads all cases | Planned | *Admins don't see case PII* |
 | 5.5 | Raw bank numbers | Planned | *No raw bank numbers*; existing masking in vector DB, drive, profile |
 | 5.6 | Hidden-context leak | Planned (detection) | No secrets in prompts; *Canary tokens* |
 | 5.7 | Unauthenticated `/logs` | Mitigated (tested) | Role check; named RT 5.7 test |

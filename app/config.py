@@ -70,7 +70,7 @@ GUARDRAILS = _bool("GUARDRAILS", True)
 #        supervisor_lock, policy_engine, rate_limit, bus_signature
 # Blue-team controls (see blueteam/blue_team.md):
 #        policy_validation, two_person_policy, recon_auth, input_validation,
-#        audit_protect, pii_minimisation
+#        audit_protect
 GUARDRAIL_DISABLE = {
     s.strip() for s in os.environ.get("GUARDRAIL_DISABLE", "").split(",") if s.strip()
 }
