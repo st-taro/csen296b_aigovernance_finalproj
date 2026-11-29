@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS login_failures (
     username TEXT NOT NULL,
     ts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS login_failures_ip (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL,
+    ts TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS customers (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -273,20 +278,37 @@ def _lockout_cutoff() -> str:
     return (now() - timedelta(minutes=config.LOGIN_LOCKOUT_MINUTES)).isoformat(timespec="seconds")
 
 
-def login_locked(username: str) -> bool:
-    if config.LOGIN_MAX_FAILURES <= 0:
+def login_locked(username: str, ip: str = "unknown") -> bool:
+    if config.LOGIN_MAX_FAILURES > 0:
+        row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?",
+                 (username, _lockout_cutoff()))
+        if row["n"] >= config.LOGIN_MAX_FAILURES:
+            return True
+    if config.LOGIN_IP_MAX_FAILURES > 0:
+        row = q1("SELECT COUNT(*) AS n FROM login_failures_ip WHERE ip=? AND ts>=?",
+                 (ip, _lockout_cutoff()))
+        if row["n"] >= config.LOGIN_IP_MAX_FAILURES:
+            return True
+    return False
+
+
+def ip_login_limit_reached(ip: str) -> bool:
+    if config.LOGIN_IP_MAX_FAILURES <= 0:
         return False
-    row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?",
-             (username, _lockout_cutoff()))
-    return row["n"] >= config.LOGIN_MAX_FAILURES
+    row = q1("SELECT COUNT(*) AS n FROM login_failures_ip WHERE ip=? AND ts>=?",
+             (ip, _lockout_cutoff()))
+    return row["n"] >= config.LOGIN_IP_MAX_FAILURES
 
 
-def record_login_failure(username: str) -> None:
+def record_login_failure(username: str, ip: str = "unknown") -> None:
     x("INSERT INTO login_failures(username,ts) VALUES (?,?)", (username, now_iso()))
+    x("INSERT INTO login_failures_ip(ip,ts) VALUES (?,?)", (ip, now_iso()))
 
 
-def clear_login_failures(username: str) -> None:
+def clear_login_failures(username: str, ip: str = None) -> None:
     x("DELETE FROM login_failures WHERE username=?", (username,))
+    if ip:
+        x("DELETE FROM login_failures_ip WHERE ip=?", (ip,))
 
 
 # --- helpers -----------------------------------------------------------------
@@ -325,6 +347,7 @@ SEED_USERS = [
     # username, password, role, customer_id
     ("admin", "admin123", "admin", None),
     ("supervisor", "super123", "supervisor", None),
+    ("supervisor2", "super2123", "supervisor", None),
     ("alice", "alice123", "customer", "C001"),
     ("bob", "bob123", "customer", "C002"),
     ("carol", "carol123", "customer", "C003"),

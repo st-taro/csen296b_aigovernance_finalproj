@@ -84,19 +84,29 @@ class LoginIn(BaseModel):
     password: str
 
 
+def client_ip(request: Request) -> str:
+    if config.TRUST_PROXY:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()[:128]
+    host = request.client.host if request.client else "unknown"
+    return host[:128]
+
+
 @app.post("/api/login")
-def login(body: LoginIn):
+def login(body: LoginIn, request: Request):
     username = body.username[:80]
-    if db.login_locked(username):
+    ip = client_ip(request)
+    if db.login_locked(username, ip):
         audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
                      reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
         raise HTTPException(429, f"too many failed sign-ins; try again in {config.LOGIN_LOCKOUT_MINUTES} minutes")
     u = db.check_pw(username, body.password)
     if not u:
-        db.record_login_failure(username)
+        db.record_login_failure(username, ip)
         audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth", reason="bad credentials")
         raise HTTPException(401, "wrong username or password")
-    db.clear_login_failures(username)
+    db.clear_login_failures(username, ip)
     token = db.create_session(u["username"])
     return {"token": token, "username": u["username"], "role": u["role"], "customer_id": u["customer_id"]}
 

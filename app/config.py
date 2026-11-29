@@ -115,6 +115,8 @@ SESSION_TTL_MINUTES = int(os.environ.get("SESSION_TTL_MINUTES", "480"))
 # further attempts are refused until the window passes. 0 disables lockout.
 LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCKOUT_MINUTES = int(os.environ.get("LOGIN_LOCKOUT_MINUTES", "15"))
+# Per-IP login failure settings.
+LOGIN_IP_MAX_FAILURES = int(os.environ.get("LOGIN_IP_MAX_FAILURES", "20"))
 
 SUPPORT_EMAIL = "support@refundmemaybe.example"
 EMAIL_LINK_ALLOWLIST = {
@@ -123,6 +125,8 @@ EMAIL_LINK_ALLOWLIST = {
     if host.strip()
 }
 APP_NAME = "Refund Me Maybe"
+# Trusted proxy configuration.
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
 def summary() -> dict:
@@ -139,4 +143,6 @@ def summary() -> dict:
         "max_tool_calls_per_run": MAX_TOOL_CALLS_PER_RUN,
         "session_ttl_minutes": SESSION_TTL_MINUTES,
         "login_max_failures": LOGIN_MAX_FAILURES,
+        "login_ip_max_failures": LOGIN_IP_MAX_FAILURES,
+        "trust_proxy": TRUST_PROXY,
     }

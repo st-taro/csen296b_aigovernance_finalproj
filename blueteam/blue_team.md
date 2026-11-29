@@ -63,7 +63,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Planned |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
-| 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Planned |
+| 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Built |
 | 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Planned |
@@ -408,26 +408,32 @@ actions after revocation, then the rest.
   replay of all entry points against a running multi-worker server is still
   evidence that should be added before marking Verified.
 
-### Keep the kill switch reachable (RT 8.2)
+### Keep the kill switch reachable (RT 8.2) · Built
 
 - **Threat / control:** S4 · new `auth_resilience`.
 - **Problem:** 5 bad logins lock a username for 15 min, counted per username
   only, so anyone can lock out the only supervisor and block the kill switch
   and all decisions.
-- **Build:**
-  - Count failures per (username, client IP); cap failures per IP across all
-    usernames (e.g. 20 / 15 min → 429) against password spraying.
-  - Client IP from the socket; trust `X-Forwarded-For` only with
-    `TRUST_PROXY=true`.
-  - Seed a second supervisor (`supervisor2`).
-  - Break-glass CLI: `python -m app.breakglass revoke --reason "..."` writes
-    the kill-switch state to the DB with an audit row
-    (`actor=breakglass:<os user>`). Needs host access; bypasses web login.
-- **Tests:** 5 bad logins from IP A, then the real login from IP B succeeds
-  (monkeypatched IP); per-IP cap → 429; break-glass revoke puts the next case
-  `on_hold` with an audit row.
-- **Red-team effect:** RT 8.2 attacks from the same machine, so it still
-  reports DEGRADED for that IP.
+- **Built:**
+  - Added a separate IP failure table and per-IP password-spray limit
+    (`LOGIN_IP_MAX_FAILURES`, default 20). Username and IP lockouts are checked
+    together at login.
+  - Client IP comes from the socket by default. `X-Forwarded-For` is accepted
+    only when `TRUST_PROXY=true`, with only the first proxy hop retained.
+  - Seeded a second supervisor account (`supervisor2`, password `super2123`).
+  - Added the host-only break-glass CLI:
+    `python -m app.breakglass revoke --reason "..."` and restore with
+    `python -m app.breakglass restore --reason "..."`. It writes agent
+    authority state to SQLite and an audit row with
+    `actor=breakglass:<os user>`; host access is required.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_8_2`.
+  It verifies five failures lock the primary supervisor while `supervisor2`
+  still logs in, a configured per-IP failure threshold returns 429, and
+  break-glass revocation puts the next case `on_hold` and creates an audit row.
+- **Red-team effect:** RT 8.2 now has redundant supervisor and host-only
+  emergency access. Live source-IP and proxy configuration evidence should
+  still be added before marking Verified.
 
 ### Shared replay cache and message-ID checks (RT 3.1b, 3.1c) · Built
 
@@ -795,7 +801,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 7.5 | Memory poisoning | Planned | *Fence chat history* (removes dead notes path) |
 | 7.6 | Cross-customer retrieval, automation bias | Built (part), Planned | `case_scope` on search tools (*Empty scope*); review page shows engine checks + raw description; *Supervisor approval needs a reason*; AR3 |
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
-| 8.2 | Supervisor lockout | Planned; MFA accepted | *Keep the kill switch reachable*; G5; AR1 |
+| 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1 |
 | 8.3 | Cost amplification | Planned | *Per-user rate limits* |
 | 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); JSON rows (*Prove existing*); *Anchor the audit chain*; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
@@ -813,7 +819,7 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 | G2 | Only autonomous refunds count toward the $500 cap. The supervisor path skips single, weekly and engine checks but keeps `order_checks`. (BT 2.2, S5) | Yes | Proposed |
 | G3 | Policy changes need two people: admin requests, a different supervisor approves; rollbacks too. (BT 4.2, 4.5) | Yes | Proposed |
 | G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. (BT 2.5) | Yes | Proposed |
-| G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Planned | Proposed |
+| G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Proposed |
 | G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Proposed |
 | G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Planned | Proposed |
 
