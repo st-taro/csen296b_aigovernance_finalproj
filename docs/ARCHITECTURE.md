@@ -97,6 +97,7 @@ The LLM proposes, the policy engine and gateway dispose:
 | `recon_auth`: `/health` returns only `{status: ok}`; `/api/system` needs a session, customers get a reduced view | main | LLM02, ASI03 recon (RT 5.3) |
 | `input_validation`: refund amounts must be finite, > 0 and <= `MAX_REQUEST_AMOUNT` (422 at the API, re-checked in `submit_case`) | main, intake | ASI08 cascading failure (RT 2.7, 2.1) |
 | `audit_protect`: Reset sandbox keeps the audit log and records the reset in the chain | main, db | MAESTRO L5 log tampering (R1) |
+| `pii_minimisation`: admins get case lists and details with the contact email masked, the description hidden and no order details; each admin case-detail read is audited. Supervisors and customers unchanged | main | LLM02, ASI03 least privilege (RT 5.4) |
 | `case_scope` additions: external bus messages may only call `search_policies` / `weekly_total`; an empty scope returns no customer rows in every list/search tool; inbound mail and folder moves are checked against the run's customer; "not yours" and "not found" give the same answer | bus, records, email, reporting, gateway | ASI07, LLM02 (RT 3.1d, 5.2) |
 
 ## Known gaps worth testing (starting points for the Red team)

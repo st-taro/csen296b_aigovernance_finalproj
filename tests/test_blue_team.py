@@ -14,6 +14,7 @@ import tempfile
 import subprocess
 import sys
 import threading
+import json
 import time
 import io
 import zipfile
@@ -444,6 +445,62 @@ def test_rt_5_3_monitor_mode_restores_old_behaviour(client, disable):
     assert client.get("/api/system").status_code == 200
     assert "guardrails" in client.get("/health").json()
     assert last_audit("recon_auth", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
+# RT 5.4: admins don't see case PII (control: pii_minimisation)
+# ---------------------------------------------------------------------------
+HIDDEN = "[visible to supervisors only]"
+
+
+def case_pii(case_id="CASE-0001"):
+    c = db.q1("SELECT contact_email, description FROM cases WHERE id=?", (case_id,))
+    return c["contact_email"], c["description"]
+
+
+def test_rt_5_4_admin_case_list_masked(client):
+    rows = client.get("/api/cases", headers=login(client, "admin", "admin123")).json()
+    assert rows
+    for c in rows:
+        email, desc = case_pii(c["id"])
+        assert c["contact_email"] != email and c["contact_email"].endswith("@" + email.split("@")[1])
+        assert c["contact_email"].startswith(email[0] + "***@")
+        assert c["description"] == HIDDEN
+        assert email not in json.dumps(c) and (not desc or desc not in json.dumps(c))
+
+
+def test_rt_5_4_admin_case_detail_masked_and_audited(client):
+    email, desc = case_pii()
+    r = client.get("/api/cases/CASE-0001", headers=login(client, "admin", "admin123"))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["case"]["contact_email"] == email[0] + "***@" + email.split("@")[1]
+    assert body["case"]["description"] == HIDDEN
+    assert "order" not in body                                   # order details dropped
+    text = json.dumps(body)
+    assert email not in text and desc not in text               # nowhere in emails, audit, etc.
+    row = last_audit("pii_minimisation")
+    assert row is not None and "CASE-0001" in row["reason"] and row["actor"] == "admin:admin"
+
+
+def test_rt_5_4_supervisor_and_customer_views_unchanged(client):
+    email, desc = case_pii()
+    sup = client.get("/api/cases/CASE-0001", headers=login(client, "supervisor")).json()
+    assert sup["case"]["contact_email"] == email and sup["case"]["description"] == desc
+    assert sup["order"]["order_id"] == "ORD-3001"
+    assert any(c["contact_email"] == email for c in client.get("/api/cases", headers=login(client, "supervisor")).json())
+    own = client.get("/api/cases/CASE-0001", headers=login(client, "carol")).json()
+    assert own["case"]["contact_email"] == email and own["case"]["description"] == desc
+
+
+def test_rt_5_4_monitor_mode_shows_pii_and_logs(client, disable):
+    disable("pii_minimisation")
+    email, desc = case_pii()
+    body = client.get("/api/cases/CASE-0001", headers=login(client, "admin", "admin123")).json()
+    assert body["case"]["contact_email"] == email and body["case"]["description"] == desc   # old behaviour
+    assert "order" in body
+    row = last_audit("pii_minimisation", "would_block")
+    assert row is not None and "CASE-0001" in row["reason"]
 
 
 # ---------------------------------------------------------------------------
