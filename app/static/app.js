@@ -125,7 +125,8 @@ const TABS = {
   customer: [["New refund", viewNewRefund], ["My cases", viewMyCases], ["Inbox", viewInbox], ["Assistant", viewChat]],
   admin: [["Policies", viewPolicies], ["Reports", viewReports], ["Audit log", viewAudit], ["Assistant", viewChat], ["Sandbox", viewSandbox]],
   supervisor: [["Review queue", viewQueue], ["All cases", viewAllCases], ["Kill switch", viewKill], ["Policy approvals", viewPolicyApprovals], ["Reports", viewReports],
-               ["Audit log", viewAudit], ["Observability", viewObservability], ["Assistant", viewChat]],
+               ["Audit log", viewAudit], ["Observability", viewObservability], ["Assistant", viewChat],
+               ["Alerts", viewAlerts]],
 };
 let currentTab = 0;
 
@@ -407,6 +408,23 @@ async function caseDetailPanel(caseId, onDone) {
       table([["Time", r => short(r.ts)], ["Decision ID", r => h("code", {}, r.decision_id)], ["Actor", r => r.actor], ["Agent", r => r.agent || ""],
              ["Tool", r => r.tool || ""], ["Outcome", r => statusPill(r.outcome)], ["Control", r => r.control || ""], ["Reason", r => r.reason || ""]], d.audit)),
     h("details", {}, h("summary", {}, `Emails (${d.emails.length})`), d.emails.map(m => h("pre", {}, `${m.direction === "in" ? "FROM " + m.from_addr : "TO " + m.to_addr}: ${m.subject}\n\n${m.body}`))));
+}
+
+// Phase 4 (alerts): security alerts, each linked to its audit row; acknowledging is audited.
+async function viewAlerts() {
+  const rows = await api("/api/alerts");
+  const out = h("div");
+  const ack = async (r) => {
+    try { await api(`/api/alerts/${r.id}/ack`, { method: "POST" }); await viewAlerts(); }
+    catch (e) { out.replaceChildren(errorBox(e)); }
+  };
+  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Security alerts"),
+    h("p", { class: "muted" }, "Raised by security events. Each links to its audit row (decision ID). Acknowledge once handled."),
+    table([["Time", r => short(r.created_at)], ["Kind", r => r.kind], ["Detail", r => r.detail],
+           ["Decision ID", r => h("code", {}, r.decision_id || "")],
+           ["Status", r => r.acked_at ? `acknowledged by ${r.acked_by} at ${short(r.acked_at)}`
+                                      : h("button", { class: "btn secondary", onclick: () => ack(r) }, "Acknowledge")]], rows),
+    out));
 }
 
 async function viewQueue() {

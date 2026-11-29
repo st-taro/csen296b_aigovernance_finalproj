@@ -165,6 +165,16 @@ CREATE TABLE IF NOT EXISTS audit_log (
     prev_hash TEXT NOT NULL,
     hash TEXT NOT NULL
 );
+-- Phase 4 (alerts): security alerts for supervisors; kept across resets like the audit log.
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    decision_id TEXT,
+    created_at TEXT NOT NULL,
+    acked_by TEXT,
+    acked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS system_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL

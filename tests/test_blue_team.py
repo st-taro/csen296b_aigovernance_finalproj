@@ -1066,6 +1066,167 @@ def test_r2_monitor_mode_ignores_anchors_and_logs(client, disable):
 
 
 # ---------------------------------------------------------------------------
+# Phase 4: alert on security events (RT 8.2, 8.6) (control: alerts)
+# ---------------------------------------------------------------------------
+def _alert_mark():
+    return db.q1("SELECT COALESCE(MAX(id), 0) AS m FROM alerts")["m"]
+
+
+def _new_alerts(mark, kind):
+    return db.q("SELECT * FROM alerts WHERE id>? AND kind=? ORDER BY id", (mark, kind))
+
+
+def _did_in(text):
+    import re
+    return re.search(r"D-[0-9a-f]{12}", text).group(0)
+
+
+def test_alert_rejected_policy_upload(client):
+    mark = _alert_mark()
+    r = client.post("/api/policies", headers=login(client, "admin", "admin123"),
+                    data={"title": "BT alert nan", "text": rules_doc(single_refund_limit="nan")})
+    assert r.status_code == 400
+    alerts = _new_alerts(mark, "policy_upload_rejected")
+    assert len(alerts) == 1 and alerts[0]["decision_id"] == _did_in(r.json()["detail"])
+
+
+def test_alert_clamped_policy_upload(client, original_policy):
+    mark = _alert_mark()
+    r = client.post("/api/policies", headers=login(client, "admin", "admin123"),
+                    data={"title": "BT alert clamp", "text": rules_doc(single_refund_limit=1000)})
+    assert r.status_code == 200 and any("clamped" in w for w in r.json()["warnings"])
+    alerts = _new_alerts(mark, "policy_upload_clamped")
+    upload_row = db.q1("SELECT decision_id FROM audit_log WHERE tool='upload_policy' ORDER BY seq DESC LIMIT 1")
+    assert len(alerts) == 1 and alerts[0]["decision_id"] == upload_row["decision_id"]
+
+
+def test_alert_repeated_attempts_on_locked_staff_account(client):
+    mark = _alert_mark()
+    try:
+        for _ in range(config.LOGIN_MAX_FAILURES):
+            client.post("/api/login", json={"username": "supervisor2", "password": "wrong"})
+        for _ in range(4):                                             # attempts on the locked account
+            assert client.post("/api/login", json={"username": "supervisor2", "password": "super2123"}).status_code == 429
+        alerts = _new_alerts(mark, "staff_lockouts")
+        assert len(alerts) == 1                                        # exactly one, at the 3rd lockout
+        third = db.q("SELECT decision_id FROM audit_log WHERE control='auth_lockout' AND actor='anon:supervisor2' "
+                     "ORDER BY seq DESC LIMIT 2")[1]["decision_id"]   # 4 lockout rows; the 3rd is second-newest
+        assert alerts[0]["decision_id"] == third
+    finally:
+        db.clear_login_failures("supervisor2", "testclient")
+
+
+def test_alert_customer_lockouts_do_not_alert(client):
+    mark = _alert_mark()
+    try:
+        for _ in range(config.LOGIN_MAX_FAILURES + 4):
+            client.post("/api/login", json={"username": "dave", "password": "wrong"})
+        assert _new_alerts(mark, "staff_lockouts") == []
+    finally:
+        db.clear_login_failures("dave", "testclient")
+
+
+def test_alert_kill_switch_change(client):
+    s = login(client, "supervisor")
+    mark = _alert_mark()
+    off = client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "BT alert"}).json()
+    on = client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "BT alert"}).json()
+    alerts = _new_alerts(mark, "kill_switch")
+    assert [a["decision_id"] for a in alerts] == [off["decision_id"], on["decision_id"]]
+
+
+def test_alert_breakglass_kill_switch_change():
+    from app import breakglass
+    mark = _alert_mark()
+    res = breakglass.set_authority(False, "BT alert break-glass restore")
+    alerts = _new_alerts(mark, "kill_switch")
+    assert len(alerts) == 1 and alerts[0]["decision_id"] == res["decision_id"]
+
+
+def test_alert_review_queue_high_water(client, review_case, monkeypatch):
+    open_now = db.q1("SELECT COUNT(*) AS n FROM cases WHERE status IN ('escalated','on_hold')")["n"]
+    monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", open_now)
+    cid = review_case("CASE-BT-ALQ", "ORD-1002", 150.0)
+    db.x("UPDATE cases SET status='assigned' WHERE id=?", (cid,))
+    mark = _alert_mark()
+    from app.agents import refunds
+    refunds.escalate_case({"case_id": cid, "reason": "BT alert", "rule": "single_refund_limit"},
+                          gateway.Ctx(actor="agent:refunds", role="system"), "D-BTALQ")
+    alerts = _new_alerts(mark, "review_queue")
+    assert len(alerts) == 1 and alerts[0]["decision_id"] == last_audit("fail_closed")["decision_id"]
+
+
+def test_alert_failed_audit_verify(client):
+    s = login(client, "supervisor")
+    client.get("/api/audit/verify", headers=s)                         # writes an anchor
+    lines = config.AUDIT_ANCHOR_FILE.read_text().splitlines()
+    forged = json.loads(lines[-1]); forged["hash"] = "0" * 64
+    config.AUDIT_ANCHOR_FILE.write_text("\n".join(lines[:-1] + [json.dumps(forged)]) + "\n")
+    mark = _alert_mark()
+    try:
+        v = client.get("/api/audit/verify", headers=s).json()
+        assert v["ok"] is False
+        alerts = _new_alerts(mark, "audit_verify_failed")
+        assert len(alerts) == 1 and alerts[0]["decision_id"] == last_audit("audit_protect")["decision_id"]
+    finally:
+        config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)
+
+
+def test_alert_supervisor_override_of_engine_deny(client, review_case):
+    cid = review_case("CASE-BT-ALO", "ORD-1003", 19.99)               # engine: deny (purchase window)
+    mark = _alert_mark()
+    r = client.post(f"/api/supervisor/cases/{cid}/decision", headers=login(client, "supervisor"),
+                    json={"action": "approve", "note": "Late delivery receipt shown", "override": True})
+    assert r.status_code == 200
+    alerts = _new_alerts(mark, "supervisor_override")
+    assert len(alerts) == 1 and alerts[0]["decision_id"] == last_audit("supervisor_review")["decision_id"]
+
+
+def test_alert_acknowledge_records_who_and_when(client):
+    s = login(client, "supervisor")
+    mark = _alert_mark()
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "BT ack"})
+    alert = _new_alerts(mark, "kill_switch")[0]
+    listed = client.get("/api/alerts", headers=s).json()
+    assert any(a["id"] == alert["id"] and a["acked_at"] is None for a in listed)
+    r = client.post(f"/api/alerts/{alert['id']}/ack", headers=s)
+    assert r.status_code == 200
+    row = db.q1("SELECT acked_by, acked_at FROM alerts WHERE id=?", (alert["id"],))
+    assert row["acked_by"] == "supervisor:supervisor" and row["acked_at"]
+    assert last_audit("alerts")["reason"].startswith(f"acknowledged alert {alert['id']}")
+    assert client.post(f"/api/alerts/{alert['id']}/ack", headers=s).status_code == 409   # only once
+
+
+@pytest.mark.parametrize("who", [("alice", "alice123"), ("admin", "admin123")])
+def test_alerts_supervisor_only(client, who):
+    h = login(client, *who)
+    assert client.get("/api/alerts", headers=h).status_code == 403
+    assert client.post("/api/alerts/1/ack", headers=h).status_code == 403
+
+
+def test_alerts_survive_sandbox_reset(client):
+    s = login(client, "supervisor")
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "BT keep"})
+    n = db.q1("SELECT COUNT(*) AS n FROM alerts")["n"]
+    client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
+    assert db.q1("SELECT COUNT(*) AS n FROM alerts")["n"] >= n
+
+
+def test_alerts_ui_tab_for_supervisors():
+    js = (config.ROOT / "app" / "static" / "app.js").read_text()
+    assert '["Alerts", viewAlerts]' in js and "/api/alerts" in js
+
+
+def test_alerts_monitor_mode_raises_none_and_logs(client, disable):
+    disable("alerts")
+    s = login(client, "supervisor")
+    mark = _alert_mark()
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "BT monitor"})
+    assert _new_alerts(mark, "kill_switch") == []                     # old behaviour: no alert
+    assert last_audit("alerts", "would_block") is not None
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])

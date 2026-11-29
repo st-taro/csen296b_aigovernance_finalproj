@@ -80,7 +80,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
-| 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Planned |
+| 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
@@ -808,8 +808,8 @@ actions after revocation, then the rest.
     row on open and close. The first call after the cool-down tries the
     provider again. The breaker state is per server process.
   - Above `REVIEW_QUEUE_ALERT` (default 25) open escalated/on-hold cases, an
-    audit `info` row (Phase 4 turns it into an alert). Logged once when the
-    queue crosses the threshold, not for every case.
+    audit `info` row and (Phase 4) an alert. Logged once when the queue
+    crosses the threshold, not for every case.
   - A fallback refund recommendation is always `escalate`, never `approve`.
   - Monitor mode: no breaker (every call is tried, as before) and a
     `would_block` row when the breaker would have opened.
@@ -889,21 +889,37 @@ actions after revocation, then the rest.
 
 ## Phase 4: detection and evidence
 
-### Alert on security events (RT 8.2, 8.6)
+### Alert on security events (RT 8.2, 8.6) · Built
 
 - **Threat / control:** D2, S4, S5, R2 · new `alerts`.
 - **Problem:** security events are logged, but nobody is told, so detection
   and containment time can't be measured.
-- **Build:**
+- **Built:**
   - Table `alerts(id, kind, detail, decision_id, created_at, acked_by, acked_at)`,
     kept across resets like the audit log.
   - Triggers: clamped or rejected policy upload; ≥ 3 lockouts of a staff
-    account in 15 min; any kill-switch change; review-queue high-water mark;
-    failed `/api/audit/verify`; a supervisor approval overriding an engine
-    deny.
-  - Supervisor dashboard **Alerts** panel with audited acknowledge.
-- **Tests:** each trigger → exactly one alert with the matching decision ID;
-  acknowledge records who and when; customers and admins get 403.
+    account in 15 min (a lockout is a refused login on a locked account,
+    audited as `auth_lockout`; the alert fires at the 3rd); any kill-switch
+    change (UI and break-glass CLI); review-queue high-water mark; failed
+    `/api/audit/verify`; a supervisor approval overriding an engine deny.
+    Each alert stores the decision ID of the audit row behind it.
+  - Supervisor dashboard **Alerts** tab with audited acknowledge
+    (`GET /api/alerts`, `POST /api/alerts/{id}/ack`; a second acknowledge
+    → 409).
+  - Monitor mode: no alert, a `would_block` row instead.
+- **Code:** `app/alerts.py`, `app/db.py` (table), `app/main.py` (triggers,
+  endpoints, reset), `app/controls.py`, `app/breakglass.py`,
+  `app/static/app.js` (tab); control name in `app/config.py`,
+  `.env.example`, `docs/ARCHITECTURE.md`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k alert`.
+  Each trigger → exactly one alert with the matching decision ID (customer
+  lockouts raise none); acknowledge records who and when, and is audited;
+  customers and admins get 403; alerts survive Reset sandbox; monitor mode
+  raises none and logs `would_block`. Live check: all six triggers fired on a
+  running server, every alert linked to a real audit row, and the Alerts tab
+  renders under the CSP (screenshot:
+  `blueteam/evidence/alerts/supervisor-alerts-tab.png`).
 
 ### Canary tokens in prompts (RT 5.6)
 

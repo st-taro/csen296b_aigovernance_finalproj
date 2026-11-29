@@ -7,7 +7,7 @@ Usage:
 import argparse
 import getpass
 
-from app import audit, db
+from app import alerts, audit, db
 
 
 def set_authority(revoked: bool, reason: str) -> dict:
@@ -22,6 +22,7 @@ def set_authority(revoked: bool, reason: str) -> dict:
         reason=("REVOKED agent authority" if revoked else "RESTORED agent authority")
         + (f": {reason}" if reason else ""),
     )
+    alerts.raise_alert("kill_switch", ("REVOKED" if revoked else "RESTORED") + f" by {actor} (break-glass)", did)
     return {**state, "decision_id": did}
 
 
