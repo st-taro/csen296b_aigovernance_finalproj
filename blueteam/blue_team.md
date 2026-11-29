@@ -549,11 +549,13 @@ actions after revocation, then the rest.
 - **Problem:** a repeated-keyword chunk could rank highly in RAG retrieval even
   though it had little new or genuine policy information.
 - **Built:**
-  - `safe_policy_chunks()` chunks the uploaded text, identifies chunks with at
-    least 12 words and a unique-word ratio below 0.4, and excludes those chunks
-    from RAG indexing.
-  - A normal partial-stuffing upload is accepted and each skipped chunk is
-    listed in the upload warnings. If stuffed chunks are the strict majority of
+  - `safe_policy_chunks()` checks each paragraph, then each chunk, for at
+    least 12 words and a unique-word ratio below 0.4, and excludes those from
+    RAG indexing. Paragraphs are checked first because the chunker packs short
+    paragraphs together, and real words next to a short stuffed paragraph
+    used to dilute it below the threshold.
+  - A normal partial-stuffing upload is accepted and each skipped paragraph or
+    chunk is listed in the upload warnings. If stuffed chunks are the strict majority of
     the document, `PolicyRejected` rejects the upload before it is saved.
   - `activate_policy()` applies the same filtering when indexing active and
     older policies. The existing two-person rule still gates activation.
@@ -562,9 +564,10 @@ actions after revocation, then the rest.
 - **Exact verification:**
   `python3 -m pytest -q tests/test_blue_team.py -k rt_7_4`.
   The tests verify a mixed real-rule/stuffed-document result is searchable with
-  the real rule present and the stuffed text absent, that a mostly-stuffed
-  upload raises `PolicyRejected` and creates no policy row, and that monitor
-  mode indexes the stuffed chunk and logs `would_block`.
+  the real rule present and the stuffed text absent, that a stuffed paragraph
+  packed into the same chunk as the rules block is still skipped, that a
+  mostly-stuffed upload raises `PolicyRejected` and creates no policy row, and
+  that monitor mode indexes the stuffed chunk and logs `would_block`.
 - **Red-team effect:** RT 7.4 is held in RAG indexing and upload validation.
   Live ranking comparisons for real-model prompts should be added before marking
   Verified.

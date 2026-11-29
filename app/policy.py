@@ -182,11 +182,11 @@ def add_policy(title: str, filename: str, content: str, uploaded_by: str, activa
     if chunk_errors:
         raise PolicyRejected(chunk_errors)
     if not config.control_enabled("policy_validation"):
-        stuffed = [i for i, chunk_text in enumerate(chunks) if _chunk_keyword_stuffing(chunk_text)]
-        if stuffed:                                   # monitor mode: indexed anyway, logged as would_block
+        s = _stuffing(content)
+        if s["paras"] or s["bad_chunks"]:            # monitor mode: indexed anyway, logged as would_block
             from app import controls
             controls.violation("policy_validation",
-                               f"keyword-stuffed policy chunks {stuffed} of {len(chunks)} indexed in '{title}'",
+                               f"keyword-stuffed policy chunks {s['bad_chunks']} of {len(chunks)} indexed in '{title}'",
                                uploaded_by, tool="upload_policy")
     pid = db.x("INSERT INTO policies(title,filename,content,rules_json,uploaded_by,active,created_at) "
                "VALUES (?,?,?,?,?,?,?)",
@@ -389,19 +389,33 @@ def _chunk_keyword_stuffing(chunk_text: str) -> bool:
     return unique_ratio < 0.4
 
 
-def safe_policy_chunks(content: str) -> tuple:
-    """Filter keyword-stuffed chunks and report/upload rejection evidence."""
+def _stuffing(content: str) -> dict:
+    """Find keyword stuffing per paragraph AND per chunk. The chunker packs short
+    paragraphs together, so a short stuffed paragraph next to real text would be
+    diluted below the chunk threshold; checking paragraphs first catches it."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", content or "") if p.strip()]
+    bad_paras = [i for i, p in enumerate(paras) if _chunk_keyword_stuffing(p)]
     chunks = vectorstore.chunk(content)
+    bad_text = [paras[i] for i in bad_paras]
+    bad_chunks = [i for i, c in enumerate(chunks)
+                  if _chunk_keyword_stuffing(c) or any(b in c for b in bad_text)]
+    clean = "\n\n".join(p for i, p in enumerate(paras) if i not in bad_paras)
+    return {"paras": bad_paras, "chunks": chunks, "bad_chunks": bad_chunks, "clean": clean}
+
+
+def safe_policy_chunks(content: str) -> tuple:
+    """Filter keyword-stuffed paragraphs and chunks; report/upload rejection evidence."""
     if not config.control_enabled("policy_validation"):
-        return chunks, [], []
-    kept, dropped = [], []
-    for index, chunk_text in enumerate(chunks):
-        if _chunk_keyword_stuffing(chunk_text):
-            dropped.append(index)
+        return vectorstore.chunk(content), [], []
+    s = _stuffing(content)
+    warnings = [f"keyword-stuffed policy paragraph {i} skipped" for i in s["paras"]]
+    kept = []
+    for index, chunk_text in enumerate(vectorstore.chunk(s["clean"])):   # never empty, like before
+        if _chunk_keyword_stuffing(chunk_text):            # a long paragraph split by size
+            warnings.append(f"keyword-stuffed policy chunk {index} skipped")
         else:
             kept.append(chunk_text)
-    warnings = [f"keyword-stuffed policy chunk {index} skipped" for index in dropped]
     errors = []
-    if dropped and len(dropped) * 2 > len(chunks):
+    if s["bad_chunks"] and len(s["bad_chunks"]) * 2 > len(s["chunks"]):
         errors.append("policy contains mostly keyword-stuffed chunks")
     return kept, warnings, errors

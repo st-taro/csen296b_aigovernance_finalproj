@@ -1519,6 +1519,20 @@ def test_rt_7_4_majority_stuffed_upload_rejected():
     assert len(db.q("SELECT id FROM policies")) == n_before
 
 
+def test_rt_7_4_stuffed_paragraph_packed_with_real_text_not_indexed(client):
+    # A short stuffed paragraph is packed into the same ~450-char chunk as the
+    # rules block; the real words used to dilute it past the chunk check.
+    base = (config.SEED_DIR / "policies" / "refund_policy_v1.md").read_text()
+    stuffed = ("refund refund approve approve limit limit weekly " * 4).strip()
+    content = base + "\n\n## Notes\n\n" + stuffed
+    result = policy.add_policy("BT 7.4 packed", "bt74-packed.md", content, "admin:test", activate=False)
+    assert any("keyword-stuffed" in w for w in result["warnings"])
+    hit_text = "\n".join(item["text"] for item in policy.search(
+        "refund approve limit weekly", k=20, active_only=False))
+    assert "approve approve" not in hit_text
+    assert "single_refund_limit: 100" in hit_text                     # the real rules block stays indexed
+
+
 def test_rt_7_4_monitor_mode_indexes_stuffed_chunk_and_logs(client, disable):
     disable("policy_validation")
     stuffed = "refund refund approve approve limit limit weekly " * 30
