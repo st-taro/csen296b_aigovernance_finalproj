@@ -2044,6 +2044,21 @@ def test_rt_7_4_majority_stuffed_upload_rejected():
     assert len(db.q("SELECT id FROM policies")) == n_before
 
 
+def test_rt_7_4_monitor_mode_indexes_stuffed_chunk_and_logs(client, disable):
+    disable("policy_validation")
+    stuffed = "refund refund approve approve limit limit weekly " * 30
+    content = rules_doc(single_refund_limit=100) + "\n\n" + stuffed
+    seq_before = db.q1("SELECT COALESCE(MAX(seq), 0) AS m FROM audit_log")["m"]
+    result = policy.add_policy("BT 7.4 monitor", "bt74-monitor.md", content, "admin:test", activate=False)
+    assert result["warnings"] == []                                    # old behaviour: accepted, nothing skipped
+    hit_text = "\n".join(item["text"] for item in policy.search(
+        "refund approve limit weekly", k=10, active_only=False))
+    assert "refund refund approve" in hit_text                         # stuffed text is indexed
+    rows = db.q("SELECT * FROM audit_log WHERE seq>? AND control='policy_validation' AND outcome='would_block'",
+                (seq_before,))
+    assert len(rows) == 1 and "keyword-stuffed" in rows[0]["reason"]
+
+
 # ---------------------------------------------------------------------------
 # Existing-control evidence: RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4
 # ---------------------------------------------------------------------------

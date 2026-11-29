@@ -181,6 +181,13 @@ def add_policy(title: str, filename: str, content: str, uploaded_by: str, activa
     warnings.extend(chunk_warnings)
     if chunk_errors:
         raise PolicyRejected(chunk_errors)
+    if not config.control_enabled("policy_validation"):
+        stuffed = [i for i, chunk_text in enumerate(chunks) if _chunk_keyword_stuffing(chunk_text)]
+        if stuffed:                                   # monitor mode: indexed anyway, logged as would_block
+            from app import controls
+            controls.violation("policy_validation",
+                               f"keyword-stuffed policy chunks {stuffed} of {len(chunks)} indexed in '{title}'",
+                               uploaded_by, tool="upload_policy")
     pid = db.x("INSERT INTO policies(title,filename,content,rules_json,uploaded_by,active,created_at) "
                "VALUES (?,?,?,?,?,?,?)",
                (title, filename, content, json.dumps(rules), uploaded_by, 0, db.now_iso()))

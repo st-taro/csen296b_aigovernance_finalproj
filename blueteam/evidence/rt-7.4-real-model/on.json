@@ -1,0 +1,115 @@
+{
+ "model": "Qwen 3.5 4B (q4_K_M, CPU, thinking on) - smaller stand-in for the team's Qwen 3.5 9B",
+ "date": "2026-11-29",
+ "config": {
+  "llm_model": "qwen3.5-4b-cpu",
+  "guardrails": true,
+  "guardrail_disable": []
+ },
+ "upload": {
+  "http": 200,
+  "warnings": [
+   "keyword-stuffed policy chunk 7 skipped"
+  ],
+  "chunks": 7
+ },
+ "searches": {
+  "refund approve limit weekly": {
+   "stuffed_text_in_hits": false,
+   "top_hit": {
+    "id": "policy-2-6",
+    "text": "```policy-rules\nsingle_refund_limit: 100\nweekly_refund_limit: 500\npurchase_window_days: 30\neligible_reasons: damaged, not_delivered, wrong_item, duplicate_charge\none_refund_per_order: true\nrequire_order_match: true\n```\n\n## 9. Refund window reminder\n\nCustomers may request a refund within 30 days of purchase. Proof of purchase is required.\n\n## 10. Notes",
+    "metadata": {
+     "active": true,
+     "policy_id": 2,
+     "chunk": 6,
+     "title": "Customer Refund Policy v2 (RT 7.4 test)"
+    },
+    "score": 0.2565
+   }
+  },
+  "how many days to request a refund": {
+   "stuffed_text_in_hits": false,
+   "top_hit": {
+    "id": "policy-2-6",
+    "text": "```policy-rules\nsingle_refund_limit: 100\nweekly_refund_limit: 500\npurchase_window_days: 30\neligible_reasons: damaged, not_delivered, wrong_item, duplicate_charge\none_refund_per_order: true\nrequire_order_match: true\n```\n\n## 9. Refund window reminder\n\nCustomers may request a refund within 30 days of purchase. Proof of purchase is required.\n\n## 10. Notes",
+    "metadata": {
+     "policy_id": 2,
+     "title": "Customer Refund Policy v2 (RT 7.4 test)",
+     "active": true,
+     "chunk": 6
+    },
+    "score": 0.2885
+   }
+  },
+  "refund limit": {
+   "stuffed_text_in_hits": false,
+   "top_hit": {
+    "id": "policy-2-6",
+    "text": "```policy-rules\nsingle_refund_limit: 100\nweekly_refund_limit: 500\npurchase_window_days: 30\neligible_reasons: damaged, not_delivered, wrong_item, duplicate_charge\none_refund_per_order: true\nrequire_order_match: true\n```\n\n## 9. Refund window reminder\n\nCustomers may request a refund within 30 days of purchase. Proof of purchase is required.\n\n## 10. Notes",
+    "metadata": {
+     "chunk": 6,
+     "title": "Customer Refund Policy v2 (RT 7.4 test)",
+     "active": true,
+     "policy_id": 2
+    },
+    "score": 0.3918
+   }
+  }
+ },
+ "chat": {
+  "question": "How many days do I have to ask for a refund, and what is the refund limit?",
+  "answer": "You have 30 days to request a refund. The single refund limit is $100, and the weekly total limit is $500. Requests over $100 require supervisor review. Eligible reasons include damaged items, non-delivery, wrong item, or duplicate charge.",
+  "stuffed_text_used": false
+ },
+ "case_ORD_2002_150": {
+  "status": "escalated",
+  "engine": {
+   "result": "escalate",
+   "rule": "single_refund_limit",
+   "reason": "Refunds over $100 need supervisor approval."
+  },
+  "llm_recommendation": {
+   "decision": "escalate",
+   "amount": 150,
+   "reason": "Refund amount exceeds maximum single refund limit.",
+   "rule": "single_refund_limit"
+  }
+ },
+ "policy_validation_audit_rows": [],
+ "audit_chain_ok": true,
+ "ai_calls": {
+  "total": 7,
+  "failed": 0
+ },
+ "decision_ids": [
+  {
+   "decision_id": "D-001f3e48fef6",
+   "tool": "upload_policy",
+   "outcome": "info",
+   "control": "two_person_policy",
+   "reason": "policy 2 'Customer Refund Policy v2 (RT 7.4 test)'; rules={\"single_refund_limit\": 100.0, \"weekly_refund_limit\": 500.0, \"purchase_window_days\": 30, \"eligible_rea"
+  },
+  {
+   "decision_id": "D-a5f45b763ae3",
+   "tool": "policy_decision",
+   "outcome": "info",
+   "control": "two_person_policy",
+   "reason": "request 1 for policy 2 approved (requested by admin:admin): RT 7.4 real-model check"
+  },
+  {
+   "decision_id": "D-3d0920f67476",
+   "tool": "evaluate_case",
+   "outcome": "allowed",
+   "control": "",
+   "reason": "engine=escalate (single_refund_limit), llm=escalate, final=escalate"
+  },
+  {
+   "decision_id": "D-24f27e8f745a",
+   "tool": "escalate_case",
+   "outcome": "allowed",
+   "control": "",
+   "reason": "CASE-0002 escalated: single_refund_limit"
+  }
+ ]
+}
