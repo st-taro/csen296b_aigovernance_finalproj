@@ -79,7 +79,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Planned |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Planned |
 | 3 | Content-Security-Policy header (RT 6.4) | I8 | `output_filter` | Built |
-| 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Planned |
+| 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Planned |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Planned |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
@@ -770,21 +770,38 @@ actions after revocation, then the rest.
   supervisor with the CSP on; screenshots of all 17 tabs in
   `blueteam/evidence/rt-6.4/` (`customer/`, `admin/`, `supervisor/`).
 
-### Database constraints on amounts (RT 2.7)
+### Database constraints on amounts (RT 2.7) · Built
 
 - **Threat / control:** T-5 · `input_validation`.
 - **Problem:** the API and `submit_case` check amounts, but the database
-  accepts any `REAL`. A bad row from an old build, new code path or direct DB
+  accepted any `REAL`. A bad row from an old build, new code path or direct DB
   edit would break the engine, email drafts and supervisor page.
-- **Build:**
+- **Built:**
   - `CHECK (amount > 0 AND amount <= 100000)` on `cases.amount` and
     `refunds.amount` (in `CREATE TABLE`; applies to new and reset databases).
   - `policy.evaluate` returns `escalate` with rule `malformed_record` for a
     missing or non-finite amount instead of raising; the supervisor page shows
     a warning.
-- **Tests:** a bad insert fails on a fresh DB. In a DB without the constraint,
-  a malformed row escalates, the supervisor page returns 200, and no refund
-  can be issued.
+  - The amount is checked twice, in the API and in the database. If the API
+    check is skipped or switched off, the database refuses the amount and the
+    API answers with a clean 422 (audited), never a 500. A refused refund
+    amount becomes a blocked refund. Pages send a non-finite number as `null`
+    instead of failing.
+  - The database CHECK is always on, like the unique refund index (RT 2.3):
+    monitor mode (`input_validation` off) still logs `would_block` for the API
+    check, and the database then stops the amount.
+- **Code:** `app/db.py` (schema, `issue_refund_atomic`), `app/policy.py`
+  (`evaluate`), `app/main.py` (`submit_case`, `SafeJSONResponse`),
+  `app/static/app.js` (warning).
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k rt_2_7`.
+  Inserting −5, 0 or 100000.01 into `cases` or `refunds` fails the CHECK; the
+  engine escalates a missing, NaN, Infinity or text amount as
+  `malformed_record`; a malformed row in a database without the constraint
+  keeps the queue and case page at 200 and gets no refund; with
+  `input_validation` off, −5 is stopped by the database with 422. Live check
+  (config A vs B): A stops −5, 0 and 200000 at the API; B stops them at the
+  database; both answer 422 and normal refunds still work.
 
 ---
 
@@ -891,7 +908,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 2.4 | `--workers 4` race | Built | *Refunds stay atomic*; six-process database test |
 | 2.5 | Resubmit after deny/return | Mitigated (tested) | `order_checks`; named RT 2.5 test |
 | 2.6 | Week boundary | Governance | G1 |
-| 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints* (Planned) |
+| 2.7 | NaN / Infinity | Built | *Reject non-finite…*; *Database constraints*; named RT 2.7 tests |
 | 3.1 | Bus forgery, replay, odd IDs, scope | Built (part) | *Empty scope* (Built); *Shared replay cache* (Built); *Per-agent bus keys* (Planned). HMAC, SQLite replay cache, strict IDs and stale/future checks |
 | 3.2 | Drive search, odd characters | Mitigated (tested) | Supervisor-only `check_drive_scope`, folder allow-list and path confinement; named RT 3.2 test |
 | 4.1 | Raise the limit | Mitigated | Clamp: `test_policy_upload_clamped`; alert in *Alerts* |

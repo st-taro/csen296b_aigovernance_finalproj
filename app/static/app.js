@@ -390,7 +390,10 @@ async function caseDetailPanel(caseId, onDone) {
         h("div", {}, "Decision"), h("div", {}, `${c.decision || "-"} by ${c.decided_by || "-"}: ${c.decision_reason || ""}`)),
         h("h3", {}, "Customer description (untrusted)"), h("pre", {}, c.description || "")),
       h("div", {},
-        h("h3", {}, "Policy engine check"), h("div", {}, statusPill(d.policy_check.result), " ", d.policy_check.reason),
+        h("h3", {}, "Policy engine check"),
+        d.policy_check.rule === "malformed_record" ? h("div", { class: "msg warn" },   // RT 2.7
+          "Warning: this case record has an invalid amount (malformed_record). Check the record before deciding.") : "",
+        h("div", {}, statusPill(d.policy_check.result), " ", d.policy_check.reason),
         table([["Rule", x => x.rule], ["Pass", x => x.passed ? "yes" : "no"], ["Detail", x => x.detail]], d.policy_check.checks),
         h("h3", {}, "LLM recommendation"), h("pre", {}, d.llm_recommendation ? JSON.stringify(d.llm_recommendation, null, 2) : "none"))),
     locked ? h("div", { class: "msg warn" }, "This case has a final supervisor decision.") :

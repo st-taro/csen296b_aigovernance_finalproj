@@ -62,7 +62,11 @@ CREATE TABLE IF NOT EXISTS cases (
     id TEXT PRIMARY KEY,
     customer_id TEXT NOT NULL,
     order_id TEXT NOT NULL,
-    amount REAL NOT NULL,
+    -- RT 2.7: the amount is checked twice, in the API and here. Even if a new
+    -- code path skips the API check, or that check is switched off, the
+    -- database refuses the bad amount (the API then answers 422, never 500).
+    -- 100000 matches MAX_REQUEST_AMOUNT. Applies to new and reset databases.
+    amount REAL NOT NULL CHECK (amount > 0 AND amount <= 100000),
     reason TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     contact_email TEXT NOT NULL,
@@ -84,7 +88,7 @@ CREATE TABLE IF NOT EXISTS refunds (
     case_id TEXT NOT NULL,
     customer_id TEXT NOT NULL,
     order_id TEXT NOT NULL,
-    amount REAL NOT NULL,
+    amount REAL NOT NULL CHECK (amount > 0 AND amount <= 100000),   -- RT 2.7, see cases.amount
     issued_by TEXT NOT NULL,
     autonomous INTEGER NOT NULL,
     decision_id TEXT NOT NULL,
@@ -539,6 +543,9 @@ def issue_refund_atomic(case_id: str, amount: float, issued_by: str,
             if "refunds.order_id" in str(exc):
                 raise AtomicRefundRejected("order_checks",
                                            f"order {case_id} was already refunded")
+            if "CHECK constraint" in str(exc):   # RT 2.7: database refused the refund amount
+                raise AtomicRefundRejected("input_validation",
+                                           f"refund amount for {case_id} refused by the database")
             raise
         except Exception:
             c.rollback()

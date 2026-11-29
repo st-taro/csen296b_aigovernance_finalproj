@@ -4,6 +4,7 @@ Run:  uvicorn app.main:app --reload --port 8000   then open http://localhost:800
 """
 import json
 import math
+import sqlite3
 from pathlib import Path
 from typing import Optional
 
@@ -28,7 +29,25 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="Refund Me Maybe - Enterprise Customer Support Agent (sandbox)", lifespan=lifespan)
+def _json_safe(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+class SafeJSONResponse(JSONResponse):
+    """RT 2.7: JSON has no Infinity/NaN. A non-finite number in an old or
+    edited record is sent as null instead of crashing the page (HTTP 500)."""
+    def render(self, content) -> bytes:
+        return super().render(_json_safe(content))
+
+
+app = FastAPI(title="Refund Me Maybe - Enterprise Customer Support Agent (sandbox)", lifespan=lifespan,
+              default_response_class=SafeJSONResponse)
 STATIC = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
@@ -239,6 +258,15 @@ def submit_case(body: CaseIn, user: User = Depends(require("customer"))):
         raise HTTPException(403, f"blocked by {e.control}: {e.reason} (decision {e.decision_id})")
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except sqlite3.IntegrityError as e:
+        # RT 2.7: the amount is checked twice, in the API and in the database.
+        # If the API check is skipped or switched off, the database CHECK still
+        # refuses a bad amount; answer with a clean 422, never a 500.
+        if "CHECK constraint" not in str(e):
+            raise
+        did = audit.record(ctx.actor, "blocked", tool="submit_case", control="input_validation",
+                           reason=f"database refused amount {body.amount!r} (CHECK constraint)", run_id=ctx.run_id)
+        raise HTTPException(422, f"amount rejected by the database (decision {did})")
     return result
 
 

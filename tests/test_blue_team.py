@@ -694,6 +694,61 @@ def test_rt_6_4_monitor_mode_sends_no_csp(client, disable):
 
 
 # ---------------------------------------------------------------------------
+# RT 2.7: database constraints on amounts (control: input_validation)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("amount", [-5, 0, 100000.01])
+def test_rt_2_7_database_rejects_bad_amounts(amount):
+    """Unique IDs and orders per run, so only the amount CHECK can refuse the insert."""
+    import sqlite3
+    ts, tag = db.now_iso(), str(amount).replace(".", "_").replace("-", "m")
+    cid, oid = f"CASE-BT-DB27-{tag}", f"ORD-DB27-{tag}"
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+                 "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (cid, "C001", oid, amount, "damaged", "", "alice@customer.example", "submitted", 0, ts, ts))
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,"
+                 "created_at) VALUES (?,?,?,?,?,?,?,?)", (cid, "C001", oid, amount, "test", 0, "D-x", ts))
+    finally:
+        db.x("DELETE FROM refunds WHERE order_id=?", (oid,))
+        db.x("DELETE FROM cases WHERE id=?", (cid,))
+
+
+@pytest.mark.parametrize("amount", [None, float("nan"), float("inf"), "abc"])
+def test_rt_2_7_engine_escalates_malformed_amount(amount):
+    r = policy.evaluate({"id": "X", "order_id": "ORD-1001", "customer_id": "C001", "amount": amount,
+                         "reason": "damaged", "description": ""})
+    assert r["result"] == "escalate" and r["rule"] == "malformed_record"
+
+
+@pytest.mark.parametrize("amount", [float("inf"), "abc"])
+def test_rt_2_7_old_database_malformed_row_is_safe(client, review_case, amount):
+    """A row the constraint would have refused (old database / direct edit): the
+    supervisor page still works, the engine escalates and no refund is issued."""
+    cid = review_case("CASE-BT-OLD27", "ORD-1002", 150.0)
+    with db._lock:
+        c = db.conn()
+        c.execute("PRAGMA ignore_check_constraints = ON")         # simulate a DB without the constraint
+        c.execute("UPDATE cases SET amount=? WHERE id=?", (amount, cid))
+        c.execute("PRAGMA ignore_check_constraints = OFF")
+        c.commit()
+    s = login(client, "supervisor")
+    assert client.get("/api/supervisor/queue", headers=s).status_code == 200
+    page = client.get(f"/api/cases/{cid}", headers=s)
+    assert page.status_code == 200, page.text
+    assert page.json()["policy_check"]["rule"] == "malformed_record"
+    client.post(f"/api/supervisor/cases/{cid}/decision", headers=s,
+                json={"action": "approve", "note": "Checking a malformed record"})
+    assert not db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (cid,))   # no refund issued
+
+
+def test_rt_2_7_supervisor_page_warns_on_malformed_record():
+    js = (config.ROOT / "app" / "static" / "app.js").read_text()
+    assert "malformed_record" in js
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])
@@ -749,11 +804,13 @@ def test_rt_2_7_non_finite_refund_amount_blocked_by_every_amount_check(client, d
     assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (cid,)) is None
 
 
-def test_rt_2_7_monitor_mode_lets_negative_through_to_the_engine(client, disable):
+def test_rt_2_7_monitor_mode_negative_stopped_by_database(client, disable):
     disable("input_validation")
     r = client.post("/api/cases", headers=login(client, "alice", "alice123"),
                     json={"order_id": "ORD-1001", "amount": -5, "reason": "damaged"})
-    assert r.status_code == 200 and r.json()["status"] == "denied"   # policy engine still holds
+    # API check is off (would_block), but the database constraint still refuses the amount:
+    # a clean 422, never a 500, and no case stored.
+    assert r.status_code == 422, r.text
     assert last_audit("input_validation", "would_block") is not None
 
 

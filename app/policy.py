@@ -6,6 +6,7 @@ proposes a decision; this engine (outside the LLM) decides what is allowed.
 """
 import io
 import json
+import math
 import re
 from datetime import datetime, timedelta
 
@@ -299,7 +300,16 @@ def evaluate(case: dict, rules: dict = None) -> dict:
         return passed
 
     order = db.q1("SELECT * FROM orders WHERE order_id=?", (case["order_id"],))
-    amount = float(case["amount"])
+    # RT 2.7: a missing or non-finite amount (old database, direct edit) goes to
+    # a human instead of crashing the engine or being decided automatically.
+    try:
+        amount = float(case.get("amount"))
+    except (TypeError, ValueError):
+        amount = float("nan")
+    if not math.isfinite(amount):
+        check("malformed_record", False, f"Amount {case.get('amount')!r} is missing or not a finite number")
+        return _result("escalate", "malformed_record",
+                       "This case record has an invalid amount; a supervisor must review it.", checks)
 
     # --- deny rules
     if not check("proof_of_purchase", order and order["customer_id"] == case["customer_id"],
