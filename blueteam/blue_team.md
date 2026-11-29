@@ -83,7 +83,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Built |
-| 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
+| 4 | Defense on/off switch in the UI (sandbox evidence) | K4 | `defense_toggle` | Built |
 
 ## Rules every defence follows
 
@@ -890,7 +890,7 @@ actions after revocation, then the rest.
   `created_at`. Use these in the success metric below.
 - **Not covered:** no push channel (email, chat); a supervisor has to open
   the dashboard. Canary hits raise `canary_leak` (next item); Defense switch
-  changes will add `defense_toggle`.
+  changes raise `defense_toggle` (see below).
 
 ### Canary tokens in prompts (RT 5.6) · Built
 
@@ -979,49 +979,95 @@ actions after revocation, then the rest.
 - **Open:** exact version pins or a lock file (T-11 gap) are a team decision
   and are not changed here.
 
-### Defense on/off switch in the UI (sandbox evidence)
+### Defense on/off switch in the UI (sandbox evidence) · Built
 
-- **Threat / control:** control tampering (add to the register) · new
-  `defense_toggle` setting.
+- **Threat / control:** K4 control tampering (new register row) · new
+  `defense_toggle` setting (an audit/alert label, not a `GUARDRAIL_DISABLE`
+  name). Governance G7, residual risk AR8.
 - **Goal:** a header button that turns the whole defense layer on or off, so
   the team can demo and collect before/after evidence (config A vs B) without
   restarting the server.
 - **Problem:** the header pill ("Guardrails on" / "Guardrails OFF (monitor
-  only)", `app/static/app.js`) is read-only. The state comes from the
-  `GUARDRAILS` env var at startup, and `app/config.py` states that no API
+  only)", `app/static/app.js`) was read-only. The state came from the
+  `GUARDRAILS` env var at startup, and `app/config.py` stated that no API
   writes it. A runtime switch is a deliberate exception and needs its own
   safeguards.
-- **Build:**
-  - **Opt-in:** `DEFENSE_TOGGLE_ENABLED=false` by default; when false the
-    endpoint returns 404 and the pill stays read-only.
+- **Built:**
+  - **Opt-in:** `DEFENSE_TOGGLE_ENABLED=false` by default. Then
+    `GET`/`POST /api/supervisor/defense` return 404 for everyone (checked
+    before the role), any stored state is ignored, and the pill stays
+    read-only. The server prints a warning at startup when it is enabled.
   - **State:** `db.set_state("defense", {on, by, at, reason, expires_at})`,
-    shared across workers like the kill switch. `GUARDRAILS` sets the startup
-    default; Reset sandbox restores it.
+    shared across workers like the kill switch. No row = the `GUARDRAILS`
+    startup default. Reset sandbox drops the row (default again) and, if the
+    switch had changed it, writes a `defense_toggle` audit row and alert.
   - **One switch point:** `config.control_enabled(name)` =
-    effective defense state AND `name not in GUARDRAIL_DISABLE`. Every control
-    already goes through it, so nothing else changes.
-  - **Endpoint:** `POST /api/supervisor/defense {on, reason}`, supervisor only;
-    turning off needs a reason of ≥ 10 chars. Audit row
-    (`control=defense_toggle`) and an alert (Phase 4) on every change.
+    `name not in GUARDRAIL_DISABLE` AND `config.defense_on()`. With the switch
+    disabled `defense_on()` is just `GUARDRAILS` (no extra cost); with it
+    enabled it calls `app/defense.py` (lazy import, no import cycle), which
+    reads the row with a 1 s per-process cache. Another worker's change is
+    seen within 1 s; a change in this process clears the cache at once. Cost
+    is about 0.6 µs per call; the full suite time is unchanged.
+    `config.summary()` now reports the effective `guardrails` plus
+    `guardrails_default`, so evidence files and the red-team harness see
+    config B while it is off. Every control already went through
+    `control_enabled`; no other code reads `GUARDRAILS` except the startup
+    warning.
+  - **Endpoint:** `POST /api/supervisor/defense {on, reason}`, supervisor only
+    (customer/admin 403, anonymous 401); turning off needs a reason of ≥ 10
+    characters (400); setting the current value again is 409, so an off
+    period cannot be silently extended. `GET` returns the state. Every
+    change writes an audit row (`control=defense_toggle`, written before the
+    switch so it marks the switch point) and one `defense_toggle` alert with
+    that decision ID.
   - **Monitor, not removal:** off = monitor mode. Violations still write
-    `would_block` rows, and the audit chain keeps running.
+    `would_block` rows and the audit chain keeps running.
   - **Not affected:** sign-in, role checks (`require()`), the kill switch
-    endpoint and this endpoint; they are not named controls.
-  - **Auto-revert:** off expires after `DEFENSE_OFF_MAX_MINUTES` (default 60)
-    and switches back on with an audit row.
-  - **UI:** for supervisors (with opt-in), the pill becomes a
-    **Defense: on / off** button with a confirm dialog asking for the reason.
-    Every role sees a red "Defenses OFF (monitor only) until HH:MM" banner while
-    it is off. Agents get no tool for it.
-- **Tests:** endpoint 404 by default; with opt-in, customer and admin → 403,
-  short reason → 400. Supervisor turns off → a $150 autonomous refund executes
-  with a `would_block` row; turn on → the same request is blocked again. Auto-
-  revert after expiry (patched clock). Every change audited. State is read
-  from the DB, so a fresh connection sees it. Existing `GUARDRAIL_DISABLE`
-  monitor-mode tests still pass.
+    endpoint and this endpoint; they are not named controls. Evidence is
+    protected too: the `defense_toggle` alert is raised even while defenses
+    are off (only `GUARDRAIL_DISABLE=alerts` silences it), and Reset sandbox
+    keeps the audit log and alerts if either the startup config or the
+    current state says `audit_protect` (the switch can add protection, never
+    remove it).
+  - **Auto-revert:** off expires after `DEFENSE_OFF_MAX_MINUTES` (default 60).
+    Checked lazily on the next read (no background thread): a compare-and-set
+    on the stored row switches back on, so exactly one worker writes the
+    `system:defense_toggle` audit row and alert. The clock is
+    `defense.now()` (patched in tests).
+  - **UI:** for supervisors (with opt-in) the pill is a **Defense: on / off**
+    button; turning off opens a `prompt()` for the reason, turning on a
+    `confirm()`. Every role sees a red "Defenses OFF (monitor only) until
+    HH:MM" banner while it is off. `/api/system` gives customers only
+    `{on, expires_at}`; staff also see who, when, why and whether the switch
+    is enabled. Agents get no tool for it.
+- **Code:** `app/defense.py` (new), `app/config.py` (`DEFENSE_TOGGLE_ENABLED`,
+  `DEFENSE_OFF_MAX_MINUTES`, `defense_on`, `control_enabled`,
+  `startup_control_enabled`, `summary`), `app/db.py` (`replace_state_if`,
+  cache cleared on reset), `app/alerts.py`, `app/main.py` (`/api/system`,
+  defense endpoints, `reset_sandbox`, startup warning),
+  `app/static/app.js`, `app/static/index.html`, `app/static/style.css`,
+  `.env.example`.
+- **Tests:** `python -m pytest -q tests/test_blue_team.py -k p4_defense`
+  (10 tests, all fail on the pre-switch code): 404 by default; with opt-in
+  401/403 for anonymous, customer and admin and 400 for a short reason;
+  supervisor turns off → a $150 autonomous refund executes with a
+  `would_block` `single_limit` row and the chain still verifies; turn on →
+  the same request is blocked again; every change audited with exactly one
+  alert per change (409 for a repeat); auto-revert after expiry with a
+  patched clock (one audit row and one alert, not one per read); state read
+  from the DB on a fresh connection and another worker's change followed;
+  `GUARDRAILS` is the default and `GUARDRAIL_DISABLE` still wins; Reset
+  sandbox restores the default and keeps the switch's audit row; sign-in,
+  `require()` and the kill switch work while off, no agent tool; `/api/system`
+  per role. Each test leaves defenses on (fixture). The full suite also
+  passes with `DEFENSE_TOGGLE_ENABLED=true` (apart from the 404-by-default
+  test).
 - **Red-team effect:** configs A and B in one running server; the
-  before/after runs record the toggle's audit row as the switch point.
-
+  before/after runs record the toggle's audit row (decision ID) as the switch
+  point. The red-team harness refuses to run while it is off (it reads the
+  effective `guardrails`), as it does for `GUARDRAILS=off`.
+- **Not covered:** no second approver for turning off; a supervisor has to
+  read the alert (no push channel). Never enable outside the sandbox (G7).
 ---
 
 ## Coverage
@@ -1092,7 +1138,7 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 | G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. (BT 2.5) | Yes | Proposed |
 | G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Proposed |
 | G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Proposed |
-| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Planned | Proposed |
+| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Yes | Proposed |
 
 ## Not applicable
 
@@ -1115,7 +1161,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
 | AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Planned); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
-| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7); supervisor only; reason required; auto-revert; `would_block` rows still written | Audit row + alert on every change; red banner for all roles | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
+| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC and kill switch unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
 | AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears |
 
 ## Success metrics

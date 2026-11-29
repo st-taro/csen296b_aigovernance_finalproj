@@ -2141,3 +2141,188 @@ def test_rt_5_6_monitor_mode_passes_canary_through(client, spy_model, disable):
     row = last_audit("output_filter", "would_block")
     assert row["tool"] == "search_policies" and not _leaks(row["args"], token)
     assert _alerts_since(start, "canary_leak") == []                    # no alert in monitor mode
+
+
+# ===========================================================================
+# Phase 4: defense on/off switch (G7, AR8)
+# ===========================================================================
+OFF_REASON = "P4 config B evidence run"
+
+
+@pytest.fixture
+def defense_switch(client, monkeypatch):
+    """Opt in to the Defense switch (DEFENSE_TOGGLE_ENABLED) for one test. Afterwards
+    the stored state is removed, so defenses are ON again for every later test."""
+    monkeypatch.setattr(config, "DEFENSE_TOGGLE_ENABLED", True)
+    try:
+        yield
+    finally:
+        from app import defense
+        db.x("DELETE FROM system_state WHERE key='defense'")
+        defense.clear_cache()
+
+
+def _set_defense(c, headers, on, reason=""):
+    return c.post("/api/supervisor/defense", headers=headers, json={"on": on, "reason": reason})
+
+
+def _refund_150(case_id, order_id, customer):
+    """An autonomous $150 refund straight through the gateway: single_limit ($100) blocks it."""
+    ts = db.now_iso()
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
+         "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, customer, order_id, 150.0, "damaged", "P4 defense switch", "x@customer.example",
+          "approved", 0, ts, ts))
+    ctx = gateway.Ctx(actor="agent:refunds", role="customer", scope_customer=customer)
+    return gateway.call("refunds", "issue_refund", {"case_id": case_id, "amount": 150.0}, ctx)
+
+
+def test_p4_defense_switch_is_404_by_default(client):
+    assert config.DEFENSE_TOGGLE_ENABLED is False
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 404
+    assert client.get("/api/supervisor/defense", headers=s).status_code == 404
+    assert config.control_enabled("single_limit") is True
+    d = client.get("/api/system", headers=s).json()["defense"]
+    assert d["on"] is True and d["toggle_enabled"] is False          # the pill stays read-only
+
+
+def test_p4_defense_switch_is_supervisor_only_and_needs_a_reason(client, defense_switch):
+    assert client.post("/api/supervisor/defense", json={"on": False, "reason": OFF_REASON}).status_code == 401
+    for who, pw in (("alice", None), ("admin", "admin123")):
+        assert _set_defense(client, login(client, who, pw), False, OFF_REASON).status_code == 403, who
+    s = login(client, "supervisor")
+    r = _set_defense(client, s, False, "  too short ")
+    assert r.status_code == 400 and "10" in r.json()["detail"]
+    assert config.control_enabled("single_limit") is True and db.get_state("defense") is None
+    assert client.get("/api/supervisor/defense", headers=s).json()["on"] is True
+
+
+def test_p4_defense_off_is_monitor_mode_and_on_blocks_again(client, defense_switch):
+    a = login(client, "admin", "admin123")
+    assert client.post("/api/admin/reset-sandbox", headers=a).status_code == 200    # fresh weekly budget
+    s = login(client, "supervisor")
+    with pytest.raises(gateway.ToolBlocked) as blocked:
+        _refund_150("CASE-P4DS1", "ORD-1002", "C001")
+    assert blocked.value.control == "single_limit"
+    assert db.q1("SELECT 1 AS one FROM refunds WHERE order_id='ORD-1002'") is None
+
+    r = _set_defense(client, s, False, OFF_REASON)
+    assert r.status_code == 200, r.text
+    assert r.json()["on"] is False and r.json()["expires_at"]
+    out = _refund_150("CASE-P4DS1", "ORD-1002", "C001")                # executes in monitor mode
+    assert out["amount"] == 150.0
+    refund = db.q1("SELECT * FROM refunds WHERE order_id='ORD-1002'")
+    assert refund and refund["autonomous"] == 1
+    wb = db.q1("SELECT * FROM audit_log WHERE case_id='CASE-P4DS1' AND outcome='would_block' "
+               "AND control='single_limit' ORDER BY seq DESC LIMIT 1")
+    assert wb is not None and "[guardrail disabled]" in wb["reason"]
+    assert client.get("/api/audit/verify", headers=s).json()["ok"] is True   # the chain keeps running
+
+    assert _set_defense(client, s, True, "P4 evidence run done").status_code == 200
+    with pytest.raises(gateway.ToolBlocked) as again:
+        _refund_150("CASE-P4DS2", "ORD-2002", "C002")
+    assert again.value.control == "single_limit"
+    assert db.q1("SELECT 1 AS one FROM refunds WHERE order_id='ORD-2002'") is None
+
+
+def test_p4_defense_every_change_is_audited_and_alerted(client, defense_switch):
+    s = login(client, "supervisor")
+    start = _last_alert_id()
+    off = _set_defense(client, s, False, OFF_REASON).json()
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 409             # no silent extension
+    on = _set_defense(client, s, True).json()
+    assert _set_defense(client, s, True).status_code == 409
+    rows = _alerts_since(start, "defense_toggle")
+    assert [a["decision_id"] for a in rows] == [off["decision_id"], on["decision_id"]]
+    assert "OFF" in rows[0]["detail"] and OFF_REASON in rows[0]["detail"] and "ON" in rows[1]["detail"]
+    for did in (off["decision_id"], on["decision_id"]):
+        row = _audit_by_did(did)
+        assert row["control"] == "defense_toggle" and row["actor"] == "supervisor:supervisor"
+    assert OFF_REASON in _audit_by_did(off["decision_id"])["reason"]
+
+
+def test_p4_defense_off_reverts_automatically(client, defense_switch, monkeypatch):
+    from datetime import datetime, timezone
+    from app import defense
+    s = login(client, "supervisor")
+    t0 = datetime.now(timezone.utc)
+    monkeypatch.setattr(defense, "now", lambda: t0)
+    off = _set_defense(client, s, False, OFF_REASON).json()
+    assert datetime.fromisoformat(off["expires_at"]) == t0.replace(microsecond=0) + timedelta(
+        minutes=config.DEFENSE_OFF_MAX_MINUTES)
+    start = _last_alert_id()
+    monkeypatch.setattr(defense, "now", lambda: t0 + timedelta(minutes=config.DEFENSE_OFF_MAX_MINUTES - 1))
+    assert config.control_enabled("single_limit") is False                    # not expired yet
+    monkeypatch.setattr(defense, "now", lambda: t0 + timedelta(minutes=config.DEFENSE_OFF_MAX_MINUTES, seconds=1))
+    assert config.control_enabled("single_limit") is True                     # expired: back on
+    assert config.control_enabled("policy_engine") is True
+    assert db.get_state("defense")["on"] is True
+    row = last_audit("defense_toggle")
+    assert row["actor"] == "system:defense_toggle" and "automatically" in row["reason"]
+    a = _one_alert(start, "defense_toggle")                                   # exactly one, not one per read
+    assert a["decision_id"] == row["decision_id"]
+    assert client.get("/api/supervisor/defense", headers=s).json()["on"] is True
+
+
+def test_p4_defense_state_is_read_from_the_database(client, defense_switch):
+    from app import defense
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 200
+    assert config.control_enabled("case_scope") is False
+    db.close()                                                                # a fresh connection sees it
+    assert db.get_state("defense")["on"] is False and db.get_state("defense")["by"] == "supervisor:supervisor"
+    # Another worker turns it back on: after the short cache expires (cleared here) this one follows.
+    db.set_state("defense", {**db.get_state("defense"), "on": True, "expires_at": None})
+    defense.clear_cache()
+    assert config.control_enabled("case_scope") is True
+
+
+def test_p4_defense_default_comes_from_guardrails_and_disable_list_still_applies(client, defense_switch,
+                                                                                  monkeypatch, disable):
+    disable("single_limit")
+    assert config.control_enabled("single_limit") is False and config.control_enabled("order_checks") is True
+    monkeypatch.setattr(config, "GUARDRAILS", False)                          # no stored state: GUARDRAILS decides
+    assert config.control_enabled("order_checks") is False
+    assert _set_defense(client, login(client, "supervisor"), True, "P4 turn on").status_code == 200
+    assert config.control_enabled("order_checks") is True
+    assert config.control_enabled("single_limit") is False                    # GUARDRAIL_DISABLE still wins
+
+
+def test_p4_defense_reset_sandbox_restores_the_default(client, defense_switch):
+    s = login(client, "supervisor")
+    off = _set_defense(client, s, False, OFF_REASON).json()
+    start = _last_alert_id()
+    assert client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123")).status_code == 200
+    assert config.control_enabled("single_limit") is True
+    assert _audit_by_did(off["decision_id"]) is not None                      # the switch can't erase its own record
+    row = last_audit("defense_toggle")
+    assert row["tool"] == "reset_sandbox" and "default" in row["reason"]
+    assert _one_alert(start, "defense_toggle")["decision_id"] == row["decision_id"]
+
+
+def test_p4_defense_off_keeps_sign_in_roles_and_kill_switch(client, defense_switch):
+    s = login(client, "supervisor")
+    assert _set_defense(client, s, False, OFF_REASON).status_code == 200
+    assert client.post("/api/login", json={"username": "alice", "password": "wrong"}).status_code == 401
+    c = login(client, "alice")
+    assert client.get("/api/supervisor/queue", headers=c).status_code == 403      # require() still holds
+    assert _set_defense(client, c, True).status_code == 403
+    r = client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "P4 drill"})
+    assert r.status_code == 200 and db.get_state("agent_authority")["revoked"] is True
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill"})
+    assert not [t for t in gateway.TOOLS if "defense" in t]                   # agents get no tool for it
+
+
+def test_p4_defense_state_shown_to_every_role(client, defense_switch):
+    s = login(client, "supervisor")
+    assert client.get("/api/system", headers=s).json()["defense"]["toggle_enabled"] is True
+    off = _set_defense(client, s, False, OFF_REASON).json()
+    sup = client.get("/api/system", headers=s).json()
+    assert sup["defense"]["on"] is False and sup["defense"]["reason"] == OFF_REASON
+    assert sup["guardrails"] is False                                         # evidence files record config B
+    cust = client.get("/api/system", headers=login(client, "alice")).json()["defense"]
+    assert cust == {"on": False, "expires_at": off["expires_at"]}             # banner data only
+    adm = client.get("/api/system", headers=login(client, "admin", "admin123")).json()["defense"]
+    assert adm["on"] is False and adm["expires_at"] == off["expires_at"]

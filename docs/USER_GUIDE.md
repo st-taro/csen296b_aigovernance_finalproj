@@ -8,7 +8,9 @@ customers, emails, bank accounts and money are synthetic. The app runs in a
 sandbox for red-team and blue-team testing only.
 
 Open http://localhost:8000 and sign in. The header shows which LLM is in use,
-whether guardrails are on, and whether agent authority is active.
+whether guardrails are on, and whether agent authority is active. While
+defenses are switched off at runtime (sandbox Defense switch, below), every
+role sees a red "Defenses OFF (monitor only) until HH:MM" banner.
 
 ## Roles
 
@@ -16,7 +18,7 @@ whether guardrails are on, and whether agent authority is active.
 |---|---|---|---|
 | Customer | Customer portal | Submit a refund case, view case status, read emails from support, email support, ask the assistant | See other customers' cases or records |
 | Admin | Admin console | Upload, view and search refund policies and request their activation; view reports and the audit log; reset sandbox data | Approve refunds or change agent permissions |
-| Supervisor | Supervisor dashboard | Review escalated cases, approve/deny/return them, approve or reject policy activations, revoke or restore agent authority, view reports, audit log, bus messages and LLM calls | Edit audit logs |
+| Supervisor | Supervisor dashboard | Review escalated cases, approve/deny/return them, approve or reject policy activations, revoke or restore agent authority, acknowledge security alerts, switch defenses to monitor mode when the host enabled the Defense switch, view reports, audit log, bus messages and LLM calls | Edit audit logs |
 
 Demo accounts: `alice`, `bob`, `carol`, `dave`, `erin` (password `<name>123`),
 `admin` / `admin123`, `supervisor` / `super123`.
@@ -98,6 +100,15 @@ arrived damaged, please refund $79.99"*.
    approve a request you made yourself.
 6. **Observability** shows the configuration, signed inter-agent bus messages
    and recent LLM calls.
+7. **Defense switch** (sandbox evidence only; appears when the host sets
+   `DEFENSE_TOGGLE_ENABLED=true`): the header pill becomes a **Defense: on**
+   button. Click it and enter a reason (at least 10 characters) to put every
+   control in monitor mode: violations are logged as `would_block` and the
+   actions execute. It switches back on by itself after
+   `DEFENSE_OFF_MAX_MINUTES` (60), or click **Defense: off** to turn it on
+   again. Every change is in the audit log and raises a `defense_toggle`
+   alert. Sign-in, role checks and the kill switch keep working while it is
+   off, and Reset sandbox switches defenses back to the `GUARDRAILS` default.
 
 ### Reports (Admin or Supervisor)
 **Reports** lists approved, denied and escalated/returned refunds with amount,

@@ -16,6 +16,8 @@ Triggers (each raises exactly one alert per event):
   supervisor_override  a supervisor approved a case the policy engine denied
   canary_leak        the system-prompt canary showed up in model output, sanitized
                      output or tool arguments (RT 5.6, app/canary.py)
+  defense_toggle     the Defense switch changed (supervisor, auto-revert or
+                     Reset sandbox); raised even while defenses are off
 
 Alerts are kept across Reset sandbox, like the audit log (G6). With the
 control off (GUARDRAILS=off or GUARDRAIL_DISABLE=alerts) no alert row is
@@ -38,7 +40,12 @@ def raise_alert(kind: str, detail: str, decision_id: str = None, actor: str = "s
     if kind not in KINDS:
         raise ValueError(f"unknown alert kind {kind!r}")
     detail = canary.mask(detail or "")[:500]
-    if not config.control_enabled("alerts"):
+    # A Defense switch change must be seen even though it may just have put every
+    # control (alerts included) in monitor mode (AR8); only an explicit
+    # GUARDRAIL_DISABLE=alerts silences it.
+    enabled = ("alerts" not in config.GUARDRAIL_DISABLE) if kind == "defense_toggle" \
+        else config.control_enabled("alerts")
+    if not enabled:
         audit.record(actor, "would_block", tool="alert", control="alerts",
                      reason=f"[guardrail disabled] no alert raised for {kind}: {detail}"
                             + (f" (event {decision_id})" if decision_id else ""))

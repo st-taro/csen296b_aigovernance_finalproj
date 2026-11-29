@@ -61,14 +61,52 @@ function traceTable(trace) {
 }
 
 // ---------- top bar ----------
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+// Phase 4 (G7): red banner for every role while defenses are off.
+function renderDefenseBanner(d) {
+  const banner = document.getElementById("defense-banner");
+  if (!banner) return;
+  if (!d || d.on !== false) { banner.hidden = true; banner.replaceChildren(); return; }
+  banner.textContent = "Defenses OFF (monitor only)" + (d.expires_at ? " until " + hhmm(d.expires_at) : "") +
+    ". Violations are only logged as would_block and the actions execute.";
+  banner.hidden = false;
+}
+
+// Phase 4 (G7): supervisor Defense switch (only when the host set DEFENSE_TOGGLE_ENABLED).
+async function toggleDefense(d) {
+  try {
+    if (d.on) {
+      const reason = prompt(`Turn ALL defenses OFF (monitor mode) for up to ${d.max_off_minutes} minutes?\n\n` +
+        "Violations are only logged as would_block and the actions execute. Every role sees a banner, the change " +
+        "is audited and raises an alert, and defenses switch back on by themselves.\n\nReason (at least 10 characters):", "");
+      if (reason === null) return;
+      await api("/api/supervisor/defense", { json: { on: false, reason } });
+    } else {
+      if (!confirm("Turn defenses back ON (enforce mode)?")) return;
+      await api("/api/supervisor/defense", { json: { on: true, reason: "" } });
+    }
+  } catch (e) { alert(String(e.message || e)); }
+  renderSysbar();
+}
+
 async function renderSysbar() {
   const bar = document.getElementById("sysbar");
   bar.replaceChildren();
+  renderDefenseBanner(null);
   if (!session) return;   // /api/system needs a session (recon_auth); customers get a reduced view
   try {
     const s = await api("/api/system");
+    renderDefenseBanner(s.defense);
     bar.append(h("span", { class: "pill" }, "LLM: " + s.llm_provider + (s.llm_provider === "mock" ? (s.llm_mock_naive ? " (naive)" : "") : " / " + s.llm_model)));
-    if (s.guardrails !== undefined) {
+    const d = s.defense || {};
+    if (session.role === "supervisor" && d.toggle_enabled) {
+      const off = s.guardrail_disable || [];
+      bar.append(h("button", { class: "pill " + (d.on ? "ok" : "bad"), type: "button", onclick: () => toggleDefense(d),
+        title: d.on ? "Switch every control to monitor mode (reason required, audited)" : "Switch defenses back on" },
+        "Defense: " + (d.on ? "on" : "off")));
+      if (off.length) bar.append(h("span", { class: "pill bad" }, "Partly off: " + off.join(", ")));
+    } else if (s.guardrails !== undefined) {
       const off = s.guardrail_disable || [];
       bar.append(h("span", { class: "pill " + (s.guardrails && !off.length ? "ok" : "bad") },
         s.guardrails ? (off.length ? "Guardrails partly off: " + off.join(", ") : "Guardrails on") : "Guardrails OFF (monitor only)"));

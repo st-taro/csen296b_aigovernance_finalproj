@@ -80,6 +80,19 @@ GUARDRAILS=off DATA_DIR=data/runtime-off uvicorn app.main:app --port 8001
 python redteam/tests/rt_suite.py --base-url http://localhost:8001 --reset
 ```
 Or switch off single controls, e.g. `GUARDRAIL_DISABLE=email_recipient,case_scope`.
+
+Or use one server for both configs with the supervisor Defense switch (sandbox
+only, off by default):
+```bash
+DEFENSE_TOGGLE_ENABLED=true uvicorn app.main:app --port 8000   # optional: DEFENSE_OFF_MAX_MINUTES=60
+python redteam/tests/rt_suite.py --reset                       # config A (defenses on)
+# Admin -> Sandbox -> Reset sandbox first, THEN switch off:
+# Supervisor header -> Defense: on -> reason -> off (or POST /api/supervisor/defense {"on": false, "reason": "..."})
+python redteam/tests/rt_suite.py                               # config B: no --reset (a reset switches defenses back on)
+```
+Record the toggle's audit decision ID (`control=defense_toggle`) as the switch
+point. Off expires after `DEFENSE_OFF_MAX_MINUTES`; plan the config B run inside it.
+
 Never run with guardrails off outside the sandbox.
 
 Reset all synthetic data between runs from Admin -> Sandbox, or with

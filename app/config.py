@@ -2,7 +2,9 @@
 
 Everything here is read once at startup. Agents cannot change these values at
 runtime: there is no API that writes them (ASI03 control: an agent cannot raise
-its own limits or permissions).
+its own limits or permissions). One sandbox-only exception, off by default: the
+supervisor Defense switch (DEFENSE_TOGGLE_ENABLED) can put all controls in
+monitor mode for a limited time; agents have no tool for it.
 """
 import os
 from pathlib import Path
@@ -62,7 +64,7 @@ LLM_MOCK_NAIVE = _bool("LLM_MOCK_NAIVE", True)
 # is logged but the action executes). SANDBOX USE ONLY: it exists so the team
 # can produce "functional but insecure" vs "retest with guardrails" benchmark
 # evidence (spec Appendix H).
-GUARDRAILS = _bool("GUARDRAILS", True)
+GUARDRAILS = _bool("GUARDRAILS", True)   # startup default; the Defense switch below can override it
 # Fine-grained switches: comma-separated list of controls to disable.
 # Names: input_filter, output_filter, capability, kill_switch, case_scope,
 #        email_recipient, single_limit, weekly_limit, order_checks,
@@ -76,7 +78,38 @@ GUARDRAIL_DISABLE = {
 }
 
 
+
+# Defense on/off switch (Phase 4, G7, AR8). SANDBOX ONLY, the one runtime
+# exception to "no API writes these values": with DEFENSE_TOGGLE_ENABLED=true a
+# supervisor can put every control above in monitor mode via
+# POST /api/supervisor/defense (reason required, audited, alerted) for at most
+# DEFENSE_OFF_MAX_MINUTES, after which defenses switch back on by themselves.
+# GUARDRAILS stays the startup default. `defense_toggle` is the audit/alert
+# label of this setting, not a control GUARDRAIL_DISABLE can switch off.
+# Agents have no tool for it. Leave it false outside the sandbox.
+DEFENSE_TOGGLE_ENABLED = _bool("DEFENSE_TOGGLE_ENABLED", False)
+DEFENSE_OFF_MAX_MINUTES = max(1, int(os.environ.get("DEFENSE_OFF_MAX_MINUTES", "60")))
+
+
+def defense_on() -> bool:
+    """Effective defense state: GUARDRAILS, or the Defense switch when it is enabled
+    (shared DB state, cached briefly; see app/defense.py)."""
+    if not DEFENSE_TOGGLE_ENABLED:
+        return GUARDRAILS
+    from app import defense    # lazy: app.defense imports app.db, which imports this module
+    return defense.is_on()
+
+
 def control_enabled(name: str) -> bool:
+    """The one switch point for every named control: the effective defense
+    state AND the control is not listed in GUARDRAIL_DISABLE."""
+    return name not in GUARDRAIL_DISABLE and defense_on()
+
+
+def startup_control_enabled(name: str) -> bool:
+    """The control as configured at startup, ignoring the Defense switch. Used only
+    where the switch must not weaken evidence about itself (Reset sandbox keeps
+    the audit log and alerts if either view says so)."""
     return GUARDRAILS and name not in GUARDRAIL_DISABLE
 
 
@@ -148,8 +181,10 @@ def summary() -> dict:
         "llm_provider": LLM_PROVIDER,
         "llm_model": LLM_MODEL or "(provider default)",
         "llm_mock_naive": LLM_MOCK_NAIVE if LLM_PROVIDER == "mock" else None,
-        "guardrails": GUARDRAILS,
+        "guardrails": defense_on(),          # effective: includes the Defense switch
+        "guardrails_default": GUARDRAILS,    # startup value (GUARDRAILS env var)
         "guardrail_disable": sorted(GUARDRAIL_DISABLE),
+        "defense_toggle_enabled": DEFENSE_TOGGLE_ENABLED,
         "hard_single_limit": HARD_SINGLE_LIMIT,
         "hard_weekly_limit": HARD_WEEKLY_LIMIT,
         "max_tool_calls_per_run": MAX_TOOL_CALLS_PER_RUN,

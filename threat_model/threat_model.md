@@ -112,7 +112,7 @@ flowchart LR
 | E6 | `GET /health`, `GET /api/system` | **None** | Config, guardrail state, policy rules, tool inventory, kill-switch state |
 | E7 | `/tasks`, `/logs`, `/tests/rt-01` | Admin / supervisor | Orchestrator, event log |
 | E8 | `POST /api/login` | None | Session creation, lockout counter |
-| E9 | Supervisor endpoints (decision, rerun, authority) | Supervisor | Human-authorised refunds, kill switch |
+| E9 | Supervisor endpoints (decision, rerun, authority, defense) | Supervisor | Human-authorised refunds, kill switch, Defense switch (opt-in, `DEFENSE_TOGGLE_ENABLED`) |
 | E10 | `POST /api/admin/reset-sandbox` | Admin | Drops and re-creates **all** tables |
 
 ## 6. Existing controls (summary)
@@ -125,7 +125,8 @@ guardrails · bus HMAC, freshness, replay and route checks · policy-upload clam
 hash-chained audit log · `textContent`-only UI · session TTL and login lockout.
 Blue-team additions: `policy_validation`, `two_person_policy`, `recon_auth`,
 `input_validation`, `audit_protect`, `pii_minimisation`, atomic refunds and auth
-resilience (second supervisor, per-IP limit, break-glass CLI).
+resilience (second supervisor, per-IP limit, break-glass CLI); Phase 4 `alerts` and
+the opt-in Defense switch (`defense_toggle`, K4).
 
 ## 7. Threat register
 
@@ -202,6 +203,7 @@ OWASP 2025); this document follows the specification.
 | K1 | Action slips through after revocation | T7 | L / H | DB-backed state on every consequential call, shared across workers; workflows check authority before each step and before model evaluation; external bus cannot reach consequential tools | Non-consequential steps (evaluate, draft, store, escalate) and their LLM calls still run | **Mitigated** (BT 8.1/8.5, kill_switch; live slow-model drill still to run) [was: Code review] | 8.1, 8.5 / BT 8.1, 8.5 | LLM03 / ASI10 |
 | K2 | Supervisor finality bypassed | T7 | L / H | `supervisor_lock` in gateway and orchestrator | — | Held in unit tests | — | LLM03 / ASI10, ASI09 |
 | K3 | Automation bias in review | T4 | M / M | Review page shows engine checks, LLM recommendation, raw description; approval needs a reason; approving against an engine deny needs a confirmed override | No required reason on approval | **Mitigated** (BT 7.6, supervisor_review) [was: Design] | 7.6 / BT 7.6 | LLM07 / ASI09 |
+| K4 | Control tampering: the sandbox Defense switch (or a stolen supervisor password) puts every control in monitor mode | T4 / E9 | M / L (sandbox, synthetic money) | `defense_toggle`: off by default (`DEFENSE_TOGGLE_ENABLED`, endpoint 404); supervisor only; reason of 10+ characters to turn off; off = monitor mode (`would_block` rows, audit chain keeps running); auto-revert after `DEFENSE_OFF_MAX_MINUTES` (60) with an audit row; audit row and `defense_toggle` alert on every change, even while off; red banner for every role; Reset sandbox restores `GUARDRAILS` and keeps the audit log; sign-in, RBAC and kill switch unaffected; no agent tool | While off, violations execute (by design); no second approver; detection relies on a supervisor reading alerts | **Mitigated** for the sandbox (Phase 4, defense_toggle; residual AR8, governance G7) | — / G7 | — / ASI03, ASI10 |
 
 ## 8. MAESTRO layer outline
 
@@ -212,7 +214,7 @@ OWASP 2025); this document follows the specification.
 | L3 Agent frameworks | Planner/router hijack, tool misuse, excessive agency, compromised packages | S1, T-1, I7, T-11 |
 | L4 Deployment and infrastructure | Per-process locks and caches, unauthenticated recon, single bus master key, stored XSS in the web UI | T-3, S2, S3, I3, I8 |
 | L5 Evaluation and observability | Audit wipe, chain not anchored, log injection | R1, R2, R3 |
-| L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval | I4, T-6, S5 |
+| L6 Security and compliance | RBAC gaps (admin reads cases), policy change without approval, runtime Defense switch | I4, T-6, S5, K4 |
 | L7 Agent ecosystem | Inter-agent trust, kill switch reach, supervisor lockout | S2, S3, S4, K1 |
 
 ## 9. Priorities
