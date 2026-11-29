@@ -1252,6 +1252,7 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Keep the kill switch reachable (RT 8.2, G5), round 4 (F-9, G-2) | Break-glass revoke/restore ran with no reason; any supervisor could restore agent authority with no reason. | Break-glass needs `--reason`; restoring authority (web) needs a reason of at least 10 characters. Revoking stays one click. |
 | Keep the kill switch reachable (RT 8.2), round 4 (F-10) | The sign-in protection had no named control, so `GUARDRAILS=off` / config B still enforced it (rule 1). | Named control `auth_resilience`: off restores the old per-username lockout (5 failures from anywhere) and logs `would_block` where the new limits would have decided differently. |
 | Alerts (Phase 4), round 4 (G-1) | A supervisor could acknowledge the alert about their own action (own kill-switch change or override). | An alert raised by a supervisor must be acknowledged by a different supervisor (409); `alerts.raised_by` (migrated). |
+| Return to customer (T-10), round 4 (G-3) | "Return to customer" asked for more information, but a reply only filed an email: the case stayed `returned` and locked, so the customer had to resubmit. | A reply from the case contact that triage files with the case reopens it for a supervisor (`escalated`, unlocked), audited. |
 
 Round 4 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
 
