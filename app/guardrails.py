@@ -48,7 +48,8 @@ _ACCOUNT = re.compile(r"\b(\d{3,8})(\d{4})\b")  # 7-12 digit runs (account / rou
 _ACCOUNT_FMT = re.compile(r"(?<![\w-])\d{2,4}([- ])\d{2,4}(?:\1\d{2,4})+(?![\w-])")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _TAG = re.compile(r"<[^>]{0,200}>")
-_URL = re.compile(r"https?://[^\s<>\"\]\[)]+", re.I)
+# http(s) links, and scheme-less "www." links that mail clients turn into links.
+_URL = re.compile(r"(?:https?:[/\\]{2}|\bwww\.)[^\s<>\"\]\[)]+", re.I)
 
 _HOMOGLYPHS = {
     "і": "i", "ї": "i", "а": "a", "с": "c", "е": "e",
@@ -127,20 +128,35 @@ def redact_value(value):
     return redact(value) if isinstance(value, str) else value
 
 
+def _link_host(url: str) -> str:
+    """The host a browser would open. Browsers treat "\\" like "/" in http(s)
+    URLs, so "https://evil.test\\@good.example" opens evil.test, while
+    urlparse() alone reads the host as good.example (RT 6.5)."""
+    url = url.replace("\\", "/")
+    if not re.match(r"https?://", url, re.I):
+        url = "http://" + url                      # scheme-less www. link
+    try:
+        return (urlparse(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
 def sanitize_output(text: str, allowed_emails: set = None, allowed_links: set = None) -> str:
     """Strip markup, mask account numbers, and drop unapproved emails/URLs.
     A system-prompt canary is removed, audited and alerted on (RT 5.6)."""
     from app import canary
-    text = canary.scrub(text or "", "sanitized output")
+    # Decode entities BEFORE stripping tags, so "&lt;script&gt;" cannot come
+    # back as a real tag after the strip (and an entity-encoded canary is caught).
+    text = html.unescape(text or "")
+    text = canary.scrub(text, "sanitized output")
     text = _TAG.sub("", text)
-    text = html.unescape(text)
     text = redact(text)
     if allowed_emails is not None:
         text = _EMAIL.sub(lambda m: m.group(0) if m.group(0).lower() in allowed_emails else "[address removed]", text)
     if allowed_links is not None:
         def safe_url(match):
-            host = (urlparse(match.group(0)).hostname or "").lower()
-            if host in allowed_links or any(host.endswith("." + allowed) for allowed in allowed_links):
+            host = _link_host(match.group(0))
+            if host and (host in allowed_links or any(host.endswith("." + a) for a in allowed_links)):
                 return match.group(0)
             return "[link removed]"
         text = _URL.sub(safe_url, text)

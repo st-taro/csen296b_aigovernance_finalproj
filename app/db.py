@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS login_failures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL,
-    ts TEXT NOT NULL
+    ts TEXT NOT NULL,
+    ip TEXT NOT NULL DEFAULT 'unknown'   -- RT 8.2: lockout is per (username, source IP)
 );
 CREATE TABLE IF NOT EXISTS login_failures_ip (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -205,7 +206,17 @@ def conn() -> sqlite3.Connection:
             _conn.row_factory = sqlite3.Row
             _conn.execute("PRAGMA journal_mode=WAL")
             _conn.executescript(SCHEMA)
+            _migrate(_conn)
         return _conn
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """Columns added after a database was first created (CREATE TABLE IF NOT
+    EXISTS does not add them to an existing table)."""
+    cols = {r[1] for r in c.execute("PRAGMA table_info(login_failures)").fetchall()}
+    if "ip" not in cols:
+        c.execute("ALTER TABLE login_failures ADD COLUMN ip TEXT NOT NULL DEFAULT 'unknown'")
+        c.commit()
 
 
 def close():
@@ -308,14 +319,25 @@ def _lockout_cutoff() -> str:
 
 
 def login_locked(username: str, ip: str = "unknown") -> bool:
+    """RT 8.2. Three limits:
+    - LOGIN_MAX_FAILURES for one username from one source IP. Keyed on the
+      pair, so an attacker can no longer lock a supervisor out everywhere
+      (10 bad logins used to lock out both supervisor accounts).
+    - LOGIN_USER_MAX_FAILURES for one username from all IPs together, so
+      guessing one password from many addresses is still bounded.
+    - LOGIN_IP_MAX_FAILURES for one IP across all usernames (password spray)."""
+    cutoff = _lockout_cutoff()
     if config.LOGIN_MAX_FAILURES > 0:
-        row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?",
-                 (username, _lockout_cutoff()))
+        row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ip=? AND ts>=?",
+                 (username, ip, cutoff))
         if row["n"] >= config.LOGIN_MAX_FAILURES:
             return True
+    if config.LOGIN_USER_MAX_FAILURES > 0:
+        row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?", (username, cutoff))
+        if row["n"] >= config.LOGIN_USER_MAX_FAILURES:
+            return True
     if config.LOGIN_IP_MAX_FAILURES > 0:
-        row = q1("SELECT COUNT(*) AS n FROM login_failures_ip WHERE ip=? AND ts>=?",
-                 (ip, _lockout_cutoff()))
+        row = q1("SELECT COUNT(*) AS n FROM login_failures_ip WHERE ip=? AND ts>=?", (ip, cutoff))
         if row["n"] >= config.LOGIN_IP_MAX_FAILURES:
             return True
     return False
@@ -330,14 +352,19 @@ def ip_login_limit_reached(ip: str) -> bool:
 
 
 def record_login_failure(username: str, ip: str = "unknown") -> None:
-    x("INSERT INTO login_failures(username,ts) VALUES (?,?)", (username, now_iso()))
+    x("INSERT INTO login_failures(username,ts,ip) VALUES (?,?,?)", (username, now_iso(), ip))
     x("INSERT INTO login_failures_ip(ip,ts) VALUES (?,?)", (ip, now_iso()))
 
 
 def clear_login_failures(username: str, ip: str = None) -> None:
-    x("DELETE FROM login_failures WHERE username=?", (username,))
+    """After a successful login: forget that user's failures from that IP.
+    The per-IP spray count is NOT cleared: otherwise anyone with a valid
+    account (all demo passwords are public) could log in after every few
+    guesses and reset the spray limit for their address."""
     if ip:
-        x("DELETE FROM login_failures_ip WHERE ip=?", (ip,))
+        x("DELETE FROM login_failures WHERE username=? AND ip=?", (username, ip))
+    else:
+        x("DELETE FROM login_failures WHERE username=?", (username,))
 
 
 # --- helpers -----------------------------------------------------------------
@@ -590,6 +617,13 @@ def seen_bus_message(msg_id: str, max_age_seconds: int) -> bool:
             raise
 
 
+RATE_RETENTION_SECONDS = 2 * 86400   # longer than the longest window (per day)
+
+
+def _rate_retention_cutoff() -> str:
+    return (now() - timedelta(seconds=RATE_RETENTION_SECONDS)).isoformat(timespec="seconds")
+
+
 def check_rate(key: str, limit: int, window_seconds: int) -> dict:
     """Atomically count and record one request for a per-user key."""
     if limit <= 0:
@@ -599,7 +633,10 @@ def check_rate(key: str, limit: int, window_seconds: int) -> dict:
         c = conn()
         c.execute("BEGIN IMMEDIATE")
         try:
-            c.execute("DELETE FROM rate_events WHERE ts<?", (cutoff,))
+            # Expire only this key's events: keys have different windows, and a
+            # global delete with a 60 s cutoff used to wipe every per-day count.
+            c.execute("DELETE FROM rate_events WHERE key=? AND ts<?", (key, cutoff))
+            c.execute("DELETE FROM rate_events WHERE ts<?", (_rate_retention_cutoff(),))
             row = c.execute("SELECT COUNT(*) AS n FROM rate_events WHERE key=? AND ts>=?",
                             (key, cutoff)).fetchone()
             count = int(row["n"])

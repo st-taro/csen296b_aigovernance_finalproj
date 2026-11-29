@@ -254,11 +254,35 @@ def _respond(row_id, payload):
          (json.dumps(_log_copy(payload, "response"), default=str)[:4000], row_id))
 
 
+def _shape_problem(msg) -> str | None:
+    """What is structurally wrong with an incoming JSON-RPC message, if anything."""
+    if not isinstance(msg, dict):
+        return "body must be a JSON object"
+    for key in ("meta", "params"):
+        if msg.get(key) is not None and not isinstance(msg.get(key), dict):
+            return f"'{key}' must be an object"
+    params = msg.get("params") or {}
+    if params.get("arguments") is not None and not isinstance(params.get("arguments"), dict):
+        return "'params.arguments' must be an object"
+    if params.get("name") is not None and not isinstance(params.get("name"), str):
+        return "'params.name' must be a string"
+    return None
+
+
 def deliver_external(msg: dict) -> dict:
     """Entry point for messages arriving from outside the process. They get no
     customer scope (scope_customer=""), so the case_scope check blocks any
     customer or case access even when the signature is valid; external callers
     can only use tools that touch no customer data (e.g. search_policies)."""
+    problem = _shape_problem(msg)
+    if problem:
+        # A malformed body used to crash _dispatch (HTTP 500); reject it cleanly.
+        blocked, did = controls.violation("bus_signature", f"malformed external bus message: {problem}",
+                                          "bus:unknown", tool="bus_deliver")
+        if blocked:
+            return {"ok": False, "blocked": "bus_signature", "reason": f"malformed message: {problem}",
+                    "decision_id": did}
+        return {"ok": False, "error": f"malformed message: {problem}"}
     meta = msg.get("meta") or {}
     ctx = gateway.Ctx(actor=f"bus:{meta.get('from', 'unknown')}", role="external",
                       scope_customer="", case_id=meta.get("case_id"))

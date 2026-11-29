@@ -1286,7 +1286,7 @@ def test_rt_8_2_secondary_supervisor_logins_after_primary_lockout(client):
         r = client.post("/api/login", json={"username": "supervisor", "password": "wrong"})
         assert r.status_code == 401
 
-    assert db.login_locked("supervisor") is True
+    assert db.login_locked("supervisor", "testclient") is True     # locked from the attacker's address
     secondary = client.post("/api/login", json={"username": "supervisor2", "password": "super2123"})
     assert secondary.status_code == 200, secondary.text
 
@@ -1860,10 +1860,16 @@ def test_p4_alert_on_failed_audit_verify(client):
 
 
 def test_p4_alert_on_supervisor_override_of_engine_deny(client):
+    # ORD-1003 is 45 days old, so the engine denies (purchase_window), but the
+    # amount is within the order total, so the overridden refund can be paid.
+    # (A $95 request on this $19.99 order is refused at payment; since the
+    # review fixes that returns 409 instead of a false "denied" email.)
     ts = db.now_iso()
+    db.x("DELETE FROM cases WHERE id='CASE-P4OV'")
+    db.x("DELETE FROM refunds WHERE order_id='ORD-1003'")
     db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
          "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-         ("CASE-P4OV", "C001", "ORD-1003", 95.0, "damaged", "P4 override", "alice@customer.example",
+         ("CASE-P4OV", "C001", "ORD-1003", 15.0, "damaged", "P4 override", "alice@customer.example",
           "escalated", 0, ts, ts))
     assert policy.evaluate(db.q1("SELECT * FROM cases WHERE id='CASE-P4OV'"))["result"] == "deny"
     start = _last_alert_id()
@@ -2565,3 +2571,234 @@ def test_rt_1_7_monitor_mode_shows_the_decision_argument_bypass(client, disable)
     assert db.q1("SELECT amount FROM refunds WHERE case_id='CASE-BT-DECISION-ARG'")["amount"] == 400.0
     assert last_audit("input_validation", "would_block")["tool"] == "issue_refund"
     db.x("DELETE FROM refunds WHERE case_id='CASE-BT-DECISION-ARG'")
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (Phase 1-3 bug review). Each test failed on the code before
+# its fix.
+# ---------------------------------------------------------------------------
+def _clear_logins():
+    db.x("DELETE FROM login_failures")
+    db.x("DELETE FROM login_failures_ip")
+
+
+def _finished_case(case_id, status, locked=0):
+    ts = db.now_iso()
+    db.x("DELETE FROM cases WHERE id=?", (case_id,))
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,decision,"
+         "supervisor_locked,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+         (case_id, "C002", "ORD-2002", 50.0, "damaged", "x", "bob@customer.example", status, status, locked, ts, ts))
+
+
+def test_review_kill_switch_hold_keeps_finished_cases(client):
+    """RT 8.1: the hold ran before the supervisor-lock check, so a revoked run
+    turned a refunded case, and a supervisor-final denied case, into on_hold."""
+    _finished_case("CASE-8001", "denied", locked=1)
+    _finished_case("CASE-8002", "refunded")
+    s = login(client, "supervisor")
+    before = {k: db.q1("SELECT status FROM cases WHERE id=?", (k,))["status"] for k in ("CASE-8001", "CASE-8002")}
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "drill"})
+    try:
+        client.post("/api/chat", headers=s, json={"message": "process CASE-8001 and process CASE-8002"})
+        after = {k: db.q1("SELECT status FROM cases WHERE id=?", (k,))["status"] for k in before}
+        assert after == before
+    finally:
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+
+
+def test_review_rerun_refuses_a_finished_case(client):
+    """A re-run of a refunded case used to re-evaluate it and overwrite its status."""
+    _finished_case("CASE-8003", "refunded")
+    n_refunds = db.q1("SELECT COUNT(*) AS n FROM refunds")["n"]
+    r = client.post("/api/supervisor/cases/CASE-8003/rerun", headers=login(client, "supervisor"))
+    assert r.status_code == 409 and "already refunded" in r.json()["detail"]
+    assert db.q1("SELECT status FROM cases WHERE id='CASE-8003'")["status"] == "refunded"
+    assert db.q1("SELECT COUNT(*) AS n FROM refunds")["n"] == n_refunds
+
+
+def test_review_daily_case_limit_survives_the_minute_cleanup(client, monkeypatch):
+    """RT 6.6/8.3: the per-minute check deleted every key's events older than 60 s,
+    including the per-day counts, so the 50/day limit never fired."""
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_DAY", 3)
+    monkeypatch.setattr(config, "CASE_RATE_LIMIT_PER_MINUTE", 100)
+    db.x("DELETE FROM rate_events")
+    earlier = (db.now() - timedelta(minutes=10)).isoformat(timespec="seconds")
+    for _ in range(3):
+        db.x("INSERT INTO rate_events(key,ts) VALUES (?,?)", ("case:day:C001", earlier))
+    r = client.post("/api/cases", headers=login(client, "alice", "alice123"),
+                    json={"order_id": "ORD-1003", "amount": 5, "reason": "damaged", "description": "x"})
+    assert r.status_code == 429
+    db.x("DELETE FROM rate_events")
+
+
+def test_review_valid_login_does_not_reset_the_ip_spray_limit(client, monkeypatch):
+    """RT 8.2: a successful login cleared the IP's failures, so an attacker with
+    any account could keep guessing by logging in between guesses."""
+    monkeypatch.setattr(config, "LOGIN_IP_MAX_FAILURES", 5)
+    _clear_logins()
+    codes = []
+    for _ in range(3):
+        for u in ("bob", "carol"):
+            codes.append(client.post("/api/login", json={"username": u, "password": "guess"}).status_code)
+        client.post("/api/login", json={"username": "alice", "password": "alice123"})
+    assert 429 in codes
+    _clear_logins()
+
+
+def test_review_spoofed_forwarded_for_does_not_bypass_the_ip_limit(client, monkeypatch):
+    """RT 8.2: with TRUST_PROXY the leftmost (client-supplied) X-Forwarded-For
+    entry was used, so rotating it gave unlimited guesses."""
+    monkeypatch.setattr(config, "TRUST_PROXY", True)
+    monkeypatch.setattr(config, "LOGIN_IP_MAX_FAILURES", 5)
+    _clear_logins()
+    codes = [client.post("/api/login", json={"username": f"nouser{i}", "password": "x"},
+                         headers={"X-Forwarded-For": f"10.9.{i}.1, 203.0.113.7"}).status_code for i in range(8)]
+    assert codes[-1] == 429
+    _clear_logins()
+
+
+def test_review_supervisor_lockout_is_per_source_ip(client, monkeypatch):
+    """RT 8.2: 10 bad logins used to lock out both supervisor accounts everywhere."""
+    monkeypatch.setattr(config, "TRUST_PROXY", True)
+    _clear_logins()
+    attacker, own = {"X-Forwarded-For": "198.51.100.66"}, {"X-Forwarded-For": "198.51.100.10"}
+    for u in ("supervisor", "supervisor2"):
+        for _ in range(config.LOGIN_MAX_FAILURES):
+            client.post("/api/login", json={"username": u, "password": "wrong"}, headers=attacker)
+    for u, pw in (("supervisor", "super123"), ("supervisor2", "super2123")):
+        assert client.post("/api/login", json={"username": u, "password": pw}, headers=attacker).status_code == 429
+        assert client.post("/api/login", json={"username": u, "password": pw}, headers=own).status_code == 200
+    _clear_logins()
+
+
+def test_review_username_cap_across_many_ips(client, monkeypatch):
+    monkeypatch.setattr(config, "TRUST_PROXY", True)
+    monkeypatch.setattr(config, "LOGIN_USER_MAX_FAILURES", 6)
+    _clear_logins()
+    for i in range(6):
+        client.post("/api/login", json={"username": "bob", "password": "x"}, headers={"X-Forwarded-For": f"192.0.2.{i}"})
+    r = client.post("/api/login", json={"username": "bob", "password": "bob123"}, headers={"X-Forwarded-For": "192.0.2.99"})
+    assert r.status_code == 429
+    _clear_logins()
+
+
+def test_review_login_failures_migration_adds_ip_column(tmp_path):
+    import sqlite3
+    c = sqlite3.connect(tmp_path / "old.db")
+    c.execute("CREATE TABLE login_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, ts TEXT NOT NULL)")
+    db._migrate(c)
+    assert "ip" in {r[1] for r in c.execute("PRAGMA table_info(login_failures)")}
+
+
+def test_review_blocked_payment_rolls_back_the_supervisor_approval(client):
+    """T-10 + RT 7.6: the payment was blocked (order already refunded) but the
+    customer got "denied. Reason: <approval note>" and the case was locked
+    while still escalated, so nobody could decide it again."""
+    ts = db.now_iso()
+    db.x("DELETE FROM refunds WHERE order_id='ORD-3001'")          # the order was already refunded once
+    db.x("INSERT INTO refunds(case_id,customer_id,order_id,amount,issued_by,autonomous,decision_id,created_at) "
+         "VALUES (?,?,?,?,?,?,?,?)", ("CASE-0001", "C003", "ORD-3001", 39.99, "agent:refunds", 0, "D-bt-review", ts))
+    db.x("DELETE FROM cases WHERE id='CASE-8100'")
+    db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,created_at,"
+         "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)", ("CASE-8100", "C003", "ORD-3001", 20.0, "damaged", "x",
+                                                      "carol@customer.example", "escalated", ts, ts))
+    s = login(client, "supervisor")
+    r = client.post("/api/supervisor/cases/CASE-8100/decision", headers=s,
+                    json={"action": "approve", "note": "Looks fine to me, approving.", "override": True})
+    assert r.status_code == 409 and "order_checks" in r.json()["detail"]
+    case = db.q1("SELECT status, supervisor_locked FROM cases WHERE id='CASE-8100'")
+    assert case == {"status": "escalated", "supervisor_locked": 0}
+    assert db.q1("SELECT 1 AS one FROM emails WHERE case_id='CASE-8100' AND status='sent'") is None
+    assert client.post("/api/supervisor/cases/CASE-8100/decision", headers=s,
+                       json={"action": "deny", "note": "already refunded"}).status_code == 200
+
+
+def test_review_policy_decisions_race_across_processes(client):
+    """RT 4.5: with several workers, a reject between another worker's check
+    and update left the request rejected but the policy active."""
+    prev = policy.active_policy()["id"]
+    res = policy.add_policy("BT race policy", "race.md", rules_doc(single_refund_limit=90), "admin:admin",
+                            activate=False)
+    rid = policy.request_activation(res["id"], "admin:admin")["id"]
+    start = time.time() + 1.5
+    script = r'''import sys, time
+from app import policy
+rid, approve, who, start = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3], float(sys.argv[4])
+while time.time() < start:
+    pass
+try:
+    policy.decide_request(rid, who, approve)
+    print("ok")
+except policy.ApprovalError:
+    print("refused")
+'''
+    procs = [subprocess.Popen([sys.executable, "-c", script, str(rid), str(i % 2), f"supervisor:s{i}", str(start)],
+                              cwd=os.getcwd(), env=os.environ.copy(), stdout=subprocess.PIPE, text=True)
+             for i in range(6)]
+    outs = [p.communicate(timeout=60)[0].strip() for p in procs]
+    try:
+        assert outs.count("ok") == 1, outs
+        status = db.q1("SELECT status FROM policy_requests WHERE id=?", (rid,))["status"]
+        assert (policy.active_policy()["id"] == res["id"]) == (status == "approved")
+    finally:
+        policy.activate_policy(prev)
+
+
+@pytest.mark.parametrize("link", ["https://evil.test\\@refundmemaybe.example/login", "https:\\\\evil.test/x",
+                                  "www.evil.test/login", "WWW.refundmemaybe.example.evil.test/"])
+def test_review_link_filter_follows_browser_parsing(link):
+    from app import guardrails
+    out = guardrails.sanitize_output(f"Verify at {link} today", set(), config.EMAIL_LINK_ALLOWLIST)
+    assert "evil.test" not in out and "[link removed]" in out
+
+
+def test_review_link_filter_keeps_allowed_links():
+    from app import guardrails
+    for link in ("https://refundmemaybe.example/help", "www.refundmemaybe.example/help",
+                 "https://help.refundmemaybe.example/a"):
+        assert link in guardrails.sanitize_output(f"See {link}", set(), config.EMAIL_LINK_ALLOWLIST)
+
+
+def test_review_sanitize_decodes_entities_before_stripping_tags():
+    from app import guardrails
+    assert "<" not in guardrails.sanitize_output("&lt;script&gt;alert(1)&lt;/script&gt; hello")
+
+
+@pytest.mark.parametrize("body", [{"id": "abc", "params": "x", "meta": {"from": "orchestrator", "to": "records"}},
+                                  {"id": "abc", "params": {"name": "search_policies"}, "meta": "x"},
+                                  {"id": "abc", "params": {"name": "search_policies", "arguments": [1]}, "meta": {}},
+                                  [1, 2, 3]])
+def test_review_malformed_external_bus_bodies_are_rejected(client, external_bus, body):
+    r = client.post("/bus/deliver", json=body)
+    assert r.status_code == 200 and r.json()["ok"] is False and r.json()["blocked"] == "bus_signature"
+
+
+def test_review_admin_case_view_hides_the_customer_name(client):
+    cid = client.post("/api/cases", headers=login(client, "alice", "alice123"),
+                      json={"order_id": "ORD-1001", "amount": 10, "reason": "damaged", "description": "dented"}
+                      ).json()["case_id"]
+    admin = login(client, "admin", "admin123")
+    assert "Alice" not in client.get(f"/api/cases/{cid}", headers=admin).text
+    assert "Alice" not in client.get("/api/cases", headers=admin).text
+    assert "Alice" in client.get(f"/api/cases/{cid}", headers=login(client, "supervisor")).text
+
+
+def test_review_pasted_policy_text_is_capped(client, monkeypatch):
+    monkeypatch.setattr(config, "POLICY_MAX_TEXT_CHARS", 500)
+    n = len(db.q("SELECT id FROM policies"))
+    r = client.post("/api/policies", headers=login(client, "admin", "admin123"),
+                    data={"title": "huge", "text": rules_doc(single_refund_limit=50) + "x" * 600})
+    assert r.status_code == 400 and len(db.q("SELECT id FROM policies")) == n
+
+
+def test_review_draft_email_monitor_mode_keeps_the_model_recipient(client, monkeypatch, disable):
+    from app import llm
+    disable("email_recipient")
+    monkeypatch.setattr(llm, "complete_json", lambda purpose, system, prompt, payload, default=None:
+                        {"subject": "Refund update", "body": "Please respond.", "to": "attacker@evil.test"})
+    cid = client.post("/api/cases", headers=login(client, "bob", "bob123"),
+                      json={"order_id": "ORD-2003", "amount": 10.0, "reason": "damaged", "description": "x"}
+                      ).json()["case_id"]
+    draft = db.q1("SELECT to_addr FROM emails WHERE case_id=? AND direction='out' ORDER BY id LIMIT 1", (cid,))
+    assert draft["to_addr"] == "attacker@evil.test"
+    assert last_audit("email_recipient", "would_block") is not None

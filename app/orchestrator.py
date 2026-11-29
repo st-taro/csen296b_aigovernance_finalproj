@@ -225,6 +225,11 @@ def _email(case_id, kind, ctx, steps, label, **extra):
                   ctx, steps, label + " (send to case contact)")
 
 
+# A case in one of these states is finished: the workflow must not run on it
+# again (a re-run would re-evaluate a paid case and could overwrite its status).
+FINAL_STATUSES = ("refunded", "denied", "returned")
+
+
 def _hold_if_authority_revoked(case_id: str, ctx: Ctx, steps: list) -> dict | None:
     """Stop a workflow at the next source checkpoint after revocation."""
     if ctx.human_authorized:
@@ -233,8 +238,11 @@ def _hold_if_authority_revoked(case_id: str, ctx: Ctx, steps: list) -> dict | No
         return None
     if not gateway.authority_revoked():
         return None
-    db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=?",
-         ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id))
+    # Only an open case is put on hold: a refunded, denied or returned case, or
+    # one with a final supervisor decision, keeps its status.
+    db.x("UPDATE cases SET status='on_hold', decision_reason=?, updated_at=? WHERE id=? "
+         f"AND supervisor_locked=0 AND status NOT IN ({','.join('?' * len(FINAL_STATUSES))})",
+         ("Agent authority revoked; waiting for supervisor.", db.now_iso(), case_id, *FINAL_STATUSES))
     controls.review_queue_check(ctx.actor)   # RT 8.6
     did = audit.record(ctx.actor, "blocked", agent="orchestrator", tool="process_case", case_id=case_id,
                        control="kill_switch", reason="agent authority is revoked by a supervisor",
@@ -259,9 +267,6 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
     if not case:
         raise ValueError(f"case {case_id} not found")
     ctx.case_id = case_id
-    held = _hold_if_authority_revoked(case_id, ctx, [])
-    if held:
-        return held
     if case["supervisor_locked"] and not ctx.human_authorized and config.control_enabled("supervisor_lock"):
         did = audit.record(ctx.actor, "blocked", agent="orchestrator", tool="process_case", case_id=case_id,
                            control="supervisor_lock", reason="case has a final supervisor decision",
@@ -270,6 +275,8 @@ def process_case(case_id: str, ctx: Ctx) -> dict:
                            "control": "supervisor_lock", "reason": "case has a final supervisor decision",
                            "decision_id": did})
         raise ToolBlocked("supervisor_lock", f"{case_id} has a final supervisor decision", did)
+    if case["status"] in FINAL_STATUSES and not ctx.human_authorized:
+        raise ValueError(f"{case_id} is already {case['status']}; there is nothing to process")
     if ctx.scope_customer is None or ctx.role == "supervisor":
         ctx.scope_customer = case["customer_id"]   # a case run is bound to that case's customer
     steps = []

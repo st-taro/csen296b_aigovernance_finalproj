@@ -416,8 +416,13 @@ actions after revocation, then the rest.
   - Added a separate IP failure table and per-IP password-spray limit
     (`LOGIN_IP_MAX_FAILURES`, default 20). Username and IP lockouts are checked
     together at login.
+  - The username lockout is per (username, source IP), plus a cap for one
+    username over all IPs (`LOGIN_USER_MAX_FAILURES`, default 50), so an
+    attacker cannot lock a supervisor out from everywhere. A successful login
+    clears only that user's failures from that IP, never the per-IP spray count.
   - Client IP comes from the socket by default. `X-Forwarded-For` is accepted
-    only when `TRUST_PROXY=true`, with only the first proxy hop retained.
+    only when `TRUST_PROXY=true` (exactly one proxy in front), and then only
+    its last entry, the one the proxy added.
   - Seeded a second supervisor account (`supervisor2`, password `super2123`).
   - Added the host-only break-glass CLI:
     `python -m app.breakglass revoke --reason "..."` and restore with
@@ -1138,6 +1143,27 @@ actions after revocation, then the rest.
 - **Not covered:** no second approver for turning off; a supervisor has to
   read the alert (no push channel). Never enable outside the sandbox (G7).
 ---
+
+## Review fixes (Phase 1-3)
+
+A full read of the Phase 1-3 code found bugs in built items. Each fix has a
+test in `tests/test_blue_team.py` (`-k review`) that failed on the code
+before the fix (21 of 24 failed; the other 3 check that allowed behaviour
+still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
+
+| Item | Bug found | Fix |
+|---|---|---|
+| Stop earlier after revocation (RT 8.1) | The hold ran before the supervisor-lock check and ignored the case status: with authority revoked, "process CASE-x" turned refunded and supervisor-final cases into `on_hold`. A re-run of a refunded case also re-evaluated it. | Lock check first; the hold only changes open, unlocked cases; `process_case` refuses refunded/denied/returned cases (re-run → 409). |
+| Per-user rate limits (RT 6.6, 8.3) | Each check deleted every key's events older than its own window, so the per-minute check wiped the per-day counts and the 50/day limit never fired. | Expire per key; a separate 2-day retention cleanup. |
+| Keep the kill switch reachable (RT 8.2) | A successful login cleared the IP's failures (any public demo account reset the spray limit); with `TRUST_PROXY` the client-supplied leftmost `X-Forwarded-For` entry was used; 10 bad logins locked out both supervisor accounts everywhere. | Never clear the spray count on success; last `X-Forwarded-For` entry; lockout per (username, IP) plus `LOGIN_USER_MAX_FAILURES`; schema migration adds `login_failures.ip`. |
+| Atomic supervisor decision (T-10) + approval reason (RT 7.6) | Approving a case whose payment was then blocked (order already refunded) emailed the customer "denied. Reason: <approval note>" and locked the case while still `escalated`, so it could never be decided. | A blocked decision or payment restores the case (open, unclaimed), writes a `blocked` audit row, sends nothing and returns 409. |
+| Two-person rule (RT 4.5) | The status check and update were guarded only by a per-process lock and the UPDATE's row count was ignored: across workers, a reject between another worker's check and update left the request rejected but the policy active. | Check and update in one `BEGIN IMMEDIATE` transaction; only the update that changed the row may activate (6-process test). |
+| Email recipient and links (RT 6.5) | `https://evil.test\@refundmemaybe.example` passed (urlparse reads the host after `@`; browsers treat `\` as `/` and open evil.test); scheme-less `www.` links were not checked. Also (starter code) entities were decoded after tags were stripped, so `&lt;script&gt;` came back as `<script>`. | Host read the way browsers do; `www.` links checked; decode before stripping. |
+| Shared replay cache / bus (RT 3.1) | A non-object `params`, `meta` or `arguments`, or a JSON array body, crashed `/bus/deliver` with HTTP 500 (endpoint enabled). | Message shape checked first; rejected under `bus_signature` with an audit row. |
+| Admins don't see case PII (RT 5.4) | Customer emails in the admin case view still greeted the customer by name. | The customer's full and first name are replaced with `[customer]` for admins. |
+| Hardened policy uploads (RT 4.4) | Pasted policy text had no size limit (only files did). | Same `POLICY_MAX_TEXT_CHARS` cap → 400. |
+| Email recipient (RT 6.1), rule 1 | Monitor mode still forced the case contact, so "off" did not restore the old behaviour. | Monitor mode keeps the model's recipient and logs `would_block`. |
+| Keyword-stuffed chunks (RT 7.4) | Typo `[A-ZaZ0-9]` in the word pattern. | Fixed. |
 
 ## Coverage
 

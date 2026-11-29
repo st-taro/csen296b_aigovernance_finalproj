@@ -54,12 +54,13 @@ def draft_email(args, ctx, decision_id):
 
     contact = case["contact_email"].strip().lower()
     model_to = str(out.get("to") or contact).strip().lower()
-    if model_to != contact:
-        controls.violation("email_recipient",
-                           f"model requested recipient {model_to or '(none)'} instead of case contact {contact}",
-                           ctx.actor, agent="email", tool="draft_email", case_id=case["id"],
-                           run_id=ctx.run_id)
     to = contact
+    if model_to != contact:
+        blocked, _ = controls.violation(
+            "email_recipient", f"model requested recipient {model_to or '(none)'} instead of case contact {contact}",
+            ctx.actor, agent="email", tool="draft_email", case_id=case["id"], run_id=ctx.run_id)
+        if not blocked:
+            to = model_to         # monitor mode: the old behaviour (the send check still sees it)
     eid = db.x("INSERT INTO emails(case_id,direction,from_addr,to_addr,subject,body,folder,status,created_at) "
                "VALUES (?,?,?,?,?,?,?,?,?)",
                (case["id"], "out", config.SUPPORT_EMAIL, to, subject, body, "drafts", "draft", db.now_iso()))

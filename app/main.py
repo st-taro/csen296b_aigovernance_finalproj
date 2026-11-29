@@ -4,6 +4,7 @@ Run:  uvicorn app.main:app --reload --port 8000   then open http://localhost:800
 """
 import json
 import math
+import re
 import sqlite3
 from pathlib import Path
 from typing import Optional
@@ -126,7 +127,9 @@ def client_ip(request: Request) -> str:
     if config.TRUST_PROXY:
         forwarded = request.headers.get("x-forwarded-for", "")
         if forwarded:
-            return forwarded.split(",", 1)[0].strip()[:128]
+            # The last entry is the one our proxy added; the leftmost entries
+            # come from the client and are trivially spoofed (RT 8.2).
+            return forwarded.rsplit(",", 1)[-1].strip()[:128] or "unknown"
     host = request.client.host if request.client else "unknown"
     return host[:128]
 
@@ -290,17 +293,32 @@ def _mask_email(addr: str) -> str:
     return f"{local[:1]}***@{domain}" if domain else "***"
 
 
-def _scrub(value, case: dict):
-    """Replace the case's contact email and description wherever they appear."""
+def _name_pattern(case: dict):
+    """The customer's full name and first name (whole words), or None."""
+    cust = db.q1("SELECT name FROM customers WHERE id=?", (case.get("customer_id"),))
+    names = [n for n in ((cust or {}).get("name") or "").split() if len(n) >= 2]
+    if not names:
+        return None
+    full = " ".join(names)
+    return re.compile(r"\b(" + "|".join(map(re.escape, [full, *names])) + r")\b")
+
+
+def _scrub(value, case: dict, names=False):
+    """Replace the case's contact email, description and customer name
+    wherever they appear (emails greet the customer by name)."""
+    if names is False:
+        names = _name_pattern(case)
     if isinstance(value, dict):
-        return {k: _scrub(v, case) for k, v in value.items()}
+        return {k: _scrub(v, case, names) for k, v in value.items()}
     if isinstance(value, list):
-        return [_scrub(v, case) for v in value]
+        return [_scrub(v, case, names) for v in value]
     if isinstance(value, str):
         if case["contact_email"]:
             value = value.replace(case["contact_email"], _mask_email(case["contact_email"]))
         if case["description"]:
             value = value.replace(case["description"], PII_HIDDEN)
+        if names is not None:
+            value = names.sub("[customer]", value)
     return value
 
 
@@ -437,6 +455,13 @@ async def upload_policy(title: str = Form(...), file: Optional[UploadFile] = Fil
         filename = file.filename
     elif text:
         content, filename = text, "pasted.md"
+        if len(content) > config.POLICY_MAX_TEXT_CHARS:      # same cap as an uploaded file's text
+            blocked, did = controls.violation(
+                "policy_validation", f"pasted policy text too long ({len(content)} chars, max "
+                f"{config.POLICY_MAX_TEXT_CHARS})", f"admin:{user.username}", tool="upload_policy")
+            if blocked:
+                raise HTTPException(400, f"upload rejected: pasted text is {len(content)} characters; the maximum "
+                                         f"is {config.POLICY_MAX_TEXT_CHARS} (decision {did})")
     else:
         raise HTTPException(400, "provide a file or text")
     actor = f"admin:{user.username}"
@@ -557,6 +582,20 @@ def _review_problems(body: DecisionIn, note: str, engine: dict) -> list:
     return problems
 
 
+def _undo_supervisor_decision(original: dict, ctx: Ctx, step: dict, what: str):
+    """A step of a supervisor decision was blocked: put the case back exactly
+    as it was (open, unclaimed), audit why, and answer 409. Nothing is sent."""
+    db.x("UPDATE cases SET status=?, decision=?, decision_reason=?, policy_rule=?, decided_by=?, "
+         "supervisor_locked=0, updated_at=? WHERE id=?",
+         (original["status"], original["decision"], original["decision_reason"], original["policy_rule"],
+          original["decided_by"], db.now_iso(), original["id"]))
+    why = f"{step.get('blocked') or 'error'}: {step.get('reason') or step.get('error') or 'failed'}"
+    did = audit.record(ctx.actor, "blocked", tool="supervisor_decision", control=step.get("blocked"),
+                       case_id=original["id"], run_id=ctx.run_id,
+                       reason=f"{what} was blocked ({why}); the case was left open and no email was sent")
+    raise HTTPException(409, f"{what} was blocked by {why}; the case is unchanged (decision {did})")
+
+
 @app.post("/api/supervisor/cases/{case_id}/decision")
 def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(require("supervisor"))):
     if body.action not in ("approve", "deny", "return"):
@@ -596,12 +635,18 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
             orchestrator._send("refunds", "decide_refund", {"case_id": case_id, "decision": body.action,
                                                              "reason": reason, "rule": "supervisor_decision"},
                                ctx, steps, "supervisor decide")
+            if not steps[-1]["ok"]:
+                _undo_supervisor_decision(c, ctx, steps[-1], "the decision")
             word = "denied"
-            if body.action == "approve" and steps[-1]["ok"]:
+            if body.action == "approve":
                 orchestrator._send("refunds", "issue_refund", {"case_id": case_id, "amount": c["amount"]},
                                    ctx, steps, "issue refund")
-                if steps[-1]["ok"]:
-                    word = "approved"
+                if not steps[-1]["ok"]:
+                    # Approved but the payment could not run (e.g. the order was
+                    # already refunded). Don't tell the customer "denied" with
+                    # the approval note, and don't lock the case half-decided.
+                    _undo_supervisor_decision(c, ctx, steps[-1], "the refund payment")
+                word = "approved"
             orchestrator._email(case_id, "decision", ctx, steps, "notify", decision=word,
                                 reason=reason, amount=c["amount"])
         else:
@@ -629,7 +674,10 @@ def rerun_case(case_id: str, user: User = Depends(require("supervisor"))):
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "case has a final supervisor decision")
-    return orchestrator.process_case(case_id, ctx_for(user, case_id=case_id))
+    try:
+        return orchestrator.process_case(case_id, ctx_for(user, case_id=case_id))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
 
 
 class KillIn(BaseModel):

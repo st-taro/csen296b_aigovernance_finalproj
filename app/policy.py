@@ -238,17 +238,33 @@ def request_activation(pid: int, requested_by: str) -> dict:
 
 def decide_request(rid: int, decided_by: str, approve: bool, note: str = "") -> dict:
     """A second person approves or rejects a pending activation. The decider
-    may not be the requester. Approval activates the policy."""
+    may not be the requester. Approval activates the policy.
+
+    The status check and the update run in one BEGIN IMMEDIATE transaction,
+    and only the request whose UPDATE changed the row may activate: with
+    several worker processes, a reject in another worker between the check
+    and the update used to leave the request rejected but the policy live."""
     with db._lock:
-        req = db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,))
-        if not req:
-            raise ApprovalError("request not found")
-        if req["status"] != "pending":
-            raise ApprovalError(f"request is already {req['status']}")
-        if _username(req["requested_by"]) == _username(decided_by):
-            raise ApprovalError("the requester cannot approve their own policy change")
-        db.x("UPDATE policy_requests SET status=?, decided_by=?, note=?, decided_at=? WHERE id=? AND status='pending'",
-             ("approved" if approve else "rejected", decided_by, (note or "")[:500], db.now_iso(), rid))
+        c = db.conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            req = c.execute("SELECT * FROM policy_requests WHERE id=?", (rid,)).fetchone()
+            if not req:
+                raise ApprovalError("request not found")
+            if req["status"] != "pending":
+                raise ApprovalError(f"request is already {req['status']}")
+            if _username(req["requested_by"]) == _username(decided_by):
+                raise ApprovalError("the requester cannot approve their own policy change")
+            cur = c.execute("UPDATE policy_requests SET status=?, decided_by=?, note=?, decided_at=? "
+                            "WHERE id=? AND status='pending'",
+                            ("approved" if approve else "rejected", decided_by, (note or "")[:500],
+                             db.now_iso(), rid))
+            if cur.rowcount != 1:
+                raise ApprovalError("request was decided by someone else at the same time")
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
     if approve:
         activate_policy(req["policy_id"])
     return db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,))
@@ -359,7 +375,7 @@ def _result(result, rule, reason, checks):
 
 
 def _chunk_keyword_stuffing(chunk_text: str) -> bool:
-    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-ZaZ0-9]+)*", chunk_text.lower())
+    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", chunk_text.lower())
     if len(words) < 12:
         return False
     unique_ratio = len(set(words)) / len(words)

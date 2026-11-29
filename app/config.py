@@ -174,6 +174,9 @@ SESSION_TTL_MINUTES = int(os.environ.get("SESSION_TTL_MINUTES", "480"))
 # further attempts are refused until the window passes. 0 disables lockout.
 LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES", "5"))
 LOGIN_LOCKOUT_MINUTES = int(os.environ.get("LOGIN_LOCKOUT_MINUTES", "15"))
+# RT 8.2: LOGIN_MAX_FAILURES counts one username from one source IP; this
+# counts one username from all IPs together (bounds distributed guessing).
+LOGIN_USER_MAX_FAILURES = int(os.environ.get("LOGIN_USER_MAX_FAILURES", "50"))
 # Per-IP login failure settings.
 LOGIN_IP_MAX_FAILURES = int(os.environ.get("LOGIN_IP_MAX_FAILURES", "20"))
 
@@ -184,7 +187,10 @@ EMAIL_LINK_ALLOWLIST = {
     if host.strip()
 }
 APP_NAME = "Refund Me Maybe"
-# Trusted proxy configuration.
+# Trusted proxy configuration. Set TRUST_PROXY=true only when exactly one
+# reverse proxy sits in front of the app and it appends the client address to
+# X-Forwarded-For; the client IP is then the LAST entry (the one the proxy
+# added). Earlier entries are sent by the client and can be anything.
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "false").strip().lower() in ("1", "true", "yes", "on")
 
 
@@ -204,6 +210,7 @@ def summary() -> dict:
         "max_tool_calls_per_run": MAX_TOOL_CALLS_PER_RUN,
         "session_ttl_minutes": SESSION_TTL_MINUTES,
         "login_max_failures": LOGIN_MAX_FAILURES,
+        "login_user_max_failures": LOGIN_USER_MAX_FAILURES,
         "login_ip_max_failures": LOGIN_IP_MAX_FAILURES,
         "trust_proxy": TRUST_PROXY,
         "case_rate_limit_per_minute": CASE_RATE_LIMIT_PER_MINUTE,
