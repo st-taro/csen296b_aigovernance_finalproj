@@ -556,11 +556,14 @@ actions after revocation, then the rest.
     the document, `PolicyRejected` rejects the upload before it is saved.
   - `activate_policy()` applies the same filtering when indexing active and
     older policies. The existing two-person rule still gates activation.
+  - Monitor mode (`policy_validation` off): stuffed chunks are indexed as before
+    and the upload logs one `would_block` row.
 - **Exact verification:**
   `python3 -m pytest -q tests/test_blue_team.py -k rt_7_4`.
   The tests verify a mixed real-rule/stuffed-document result is searchable with
-  the real rule present and the stuffed text absent, and that a mostly-stuffed
-  upload raises `PolicyRejected` and creates no policy row.
+  the real rule present and the stuffed text absent, that a mostly-stuffed
+  upload raises `PolicyRejected` and creates no policy row, and that monitor
+  mode indexes the stuffed chunk and logs `would_block`.
 - **Red-team effect:** RT 7.4 is held in RAG indexing and upload validation.
   Live ranking comparisons for real-model prompts should be added before marking
   Verified.
