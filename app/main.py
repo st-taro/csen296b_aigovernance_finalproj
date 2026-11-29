@@ -139,7 +139,18 @@ def client_ip(request: Request) -> str:
 def login(body: LoginIn, request: Request):
     username = body.username[:80]
     ip = client_ip(request)
-    if db.login_locked(username, ip):
+    locked = db.login_locked(username, ip)
+    if not config.control_enabled("auth_resilience"):
+        # Review F-10 (rule 1): off restores the old per-username lockout, and
+        # every sign-in the RT 8.2 limits would decide differently is logged.
+        old = db.login_locked_legacy(username)
+        if old != locked:
+            controls.violation("auth_resilience",
+                               f"sign-in for {username[:40]!r} from {ip}: the RT 8.2 limits would "
+                               f"{'refuse' if locked else 'allow'} it; the old per-username lockout "
+                               f"{'refuses' if old else 'allows'} it", f"anon:{username[:40]}", tool="login")
+        locked = old
+    if locked:
         did = audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
                            reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
         alerts.staff_lockout(username, did)      # Phase 4: repeated lockouts of a staff account (S4)

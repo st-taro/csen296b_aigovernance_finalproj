@@ -72,7 +72,7 @@ GUARDRAILS = _bool("GUARDRAILS", True)   # startup default; the Defense switch b
 # Blue-team controls (see blueteam/blue_team.md):
 #        policy_validation, two_person_policy, recon_auth, input_validation,
 #        audit_protect, pii_minimisation, supervisor_review, fail_closed,
-#        alerts, case_state
+#        alerts, case_state, auth_resilience
 #        (audit_protect also covers the external audit anchor, R2;
 #        input_validation also covers tool-argument schemas, RT 1.7)
 GUARDRAIL_DISABLE = {

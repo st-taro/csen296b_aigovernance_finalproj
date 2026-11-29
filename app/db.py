@@ -384,6 +384,16 @@ def login_locked(username: str, ip: str = "unknown") -> bool:
     return False
 
 
+def login_locked_legacy(username: str) -> bool:
+    """The sign-in lockout before RT 8.2: LOGIN_MAX_FAILURES failures for a
+    username from any IP lock it everywhere, and there is no per-IP cap. Used
+    when the auth_resilience control is off (monitor mode, config B)."""
+    if config.LOGIN_MAX_FAILURES <= 0:
+        return False
+    row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?", (username, _lockout_cutoff()))
+    return row["n"] >= config.LOGIN_MAX_FAILURES
+
+
 def ip_login_limit_reached(ip: str) -> bool:
     if config.LOGIN_IP_MAX_FAILURES <= 0:
         return False

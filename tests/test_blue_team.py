@@ -3605,3 +3605,28 @@ def test_review_g2_restoring_authority_needs_a_reason(client):
     finally:
         r = client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "drill over, restored"})
         assert r.status_code == 200 and db.get_state("agent_authority")["revoked"] is False
+
+
+# ---------------------------------------------------------------------------
+# F-10: RT 8.2 sign-in protection is a named control (auth_resilience)
+# ---------------------------------------------------------------------------
+def test_review_f10_auth_resilience_monitor_mode_restores_old_lockout(client, disable):
+    db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
+    attacker = TestClient(app, client=("203.0.113.70", 1))
+    defender = TestClient(app, client=("198.51.100.70", 1))
+    try:
+        for _ in range(config.LOGIN_MAX_FAILURES):
+            attacker.post("/api/login", json={"username": "supervisor2", "password": "wrong"})
+        # control on (default): the attacker's failures do not lock the defender's IP out
+        ok = defender.post("/api/login", json={"username": "supervisor2", "password": "super2123"})
+        assert ok.status_code == 200, ok.text
+        db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
+        for _ in range(config.LOGIN_MAX_FAILURES):
+            attacker.post("/api/login", json={"username": "supervisor2", "password": "wrong"})
+        disable("auth_resilience")
+        r = defender.post("/api/login", json={"username": "supervisor2", "password": "super2123"})
+        assert r.status_code == 429, r.text                             # old behaviour: locked everywhere
+        row = last_audit("auth_resilience", "would_block")
+        assert row is not None and "198.51.100.70" in row["reason"]
+    finally:
+        db.x("DELETE FROM login_failures"); db.x("DELETE FROM login_failures_ip")
