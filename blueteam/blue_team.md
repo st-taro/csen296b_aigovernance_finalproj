@@ -82,7 +82,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Database constraints on amounts (RT 2.7) | T-5 | `input_validation` | Built |
 | 4 | Alert on security events (RT 8.2, 8.6) | D2, S4, S5, R2 | `alerts` | Built |
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
-| 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Planned |
+| 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Built |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | (new) | `defense_toggle` | Planned |
 
 ## Rules every defence follows
@@ -949,14 +949,23 @@ actions after revocation, then the rest.
   all four, `would_block` rows only.
 - **Limit:** detection only; paraphrased leaks are missed (AR2).
 
-### Dependency audit (BT 9, layer 3)
+### Dependency audit (BT 9, layer 3) · Built
 
 - **Threat / control:** supply chain (LLM04 / ASI04 review in the progress
-  report) · process only.
-- **Build:** run `pip-audit -r requirements.txt` before each evidence run;
-  save output under `blueteam/evidence/`; record each finding and whether it
-  is reachable from the app.
-- **Tests:** none; the saved report is the evidence.
+  report; register T-11) · process only.
+- **Built:** added `pip-audit` to `requirements.txt` and ran
+  `pip-audit -r requirements.txt` (2026-11-29, 116 packages);
+  output saved under `blueteam/evidence/dependency-audit/` with each finding
+  and whether it is reachable from the app.
+- **Result:** 4 known vulnerabilities, all in `chromadb` (no fixed version
+  yet), none reachable: the app uses ChromaDB as an embedded library
+  (`PersistentClient`), never as a server, and does not use
+  `trust_remote_code`; the findings affect only the Chroma server's HTTP
+  endpoints and permission system.
+- **Process:** re-run before each evidence run; if the app ever runs Chroma as
+  a server, upgrade or disable that server first.
+- **Tests:** none; the saved report is the evidence
+  (`blueteam/evidence/dependency-audit/README.md`).
 
 ### Defense on/off switch in the UI (sandbox evidence)
 
