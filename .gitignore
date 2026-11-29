@@ -54,3 +54,5 @@ redteam/results/
 potential_additions.md
 # RT 3.1d: per-agent bus signing keys (secret), in any data folder
 bus_keys.json
+# R2: audit anchor signing key (secret), in any data folder
+audit_anchor_key

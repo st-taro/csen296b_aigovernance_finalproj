@@ -29,7 +29,10 @@ import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import config, db, gateway, policy, llm  # noqa: E402
-from app.main import app  # noqa: E402
+from app.main import app  # noqa: E402,F811
+
+# R2: this module's audit anchors go to a temporary file, not the repo's logs/.
+config.AUDIT_ANCHOR_FILE = __import__("pathlib").Path(tempfile.mkdtemp(prefix="rmm-anchor-")) / "audit_anchor.jsonl"
 
 
 @pytest.fixture(scope="module")
@@ -970,6 +973,99 @@ def test_rt_1_7_monitor_mode_runs_and_logs(client, disable):
 
 
 # ---------------------------------------------------------------------------
+# R2 (RT 8.4): anchor the audit chain outside the database (control: audit_protect)
+# ---------------------------------------------------------------------------
+def _recompute_chain_after_edit(seq):
+    """An insider edits one audit row in SQLite and recomputes every hash after it."""
+    from app import audit
+    rows = db.q("SELECT * FROM audit_log ORDER BY seq")
+    prev = audit.GENESIS
+    with db._lock:
+        c = db.conn()
+        for r in rows:
+            body = {k: r[k] for k in ("decision_id", "ts", "run_id", "actor", "agent", "tool",
+                                      "case_id", "args", "outcome", "control", "reason")}
+            if r["seq"] == seq:
+                body["reason"] = "nothing happened here"
+            h = audit._row_hash(prev, body)
+            c.execute("UPDATE audit_log SET reason=?, prev_hash=?, hash=? WHERE seq=?", (body["reason"], prev, h, r["seq"]))
+            prev = h
+        c.commit()
+
+
+def _fill_audit_to(n):
+    from app import audit
+    while db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"] < n:
+        audit.record("test:filler", "info", tool="bt_r2", reason="filler row")
+
+
+def test_r2_anchor_written_every_50_rows_and_on_verify(client):
+    from app import audit
+    _fill_audit_to(db.q1("SELECT MAX(seq) AS m FROM audit_log")["m"] + 60)
+    anchors = audit.read_anchors()
+    assert anchors and all(a["seq"] % 50 == 0 for a in anchors if a["why"] == "every_50")
+    n = len(anchors)
+    assert client.get("/api/audit/verify", headers=login(client, "supervisor")).json()["ok"] is True
+    assert len(audit.read_anchors()) == n + 1 and audit.read_anchors()[-1]["why"] == "verify"
+
+
+def test_r2_recomputed_chain_caught_at_first_anchored_row(client):
+    from app import audit
+    _fill_audit_to(db.q1("SELECT MAX(seq) AS m FROM audit_log")["m"] + 60)
+    s = login(client, "supervisor")
+    assert client.get("/api/audit/verify", headers=s).json()["ok"] is True      # anchors the head
+    first = min(a["seq"] for a in audit.read_anchors())
+    victim = first - 3                                                            # a row before the first anchor
+    _recompute_chain_after_edit(victim)
+    v = client.get("/api/audit/verify", headers=s).json()
+    assert v["ok"] is False and v["broken_at_seq"] == first and v["anchor"] is True
+    config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)                              # later tests start fresh
+
+
+def test_r2_forged_anchor_line_detected(client):
+    from app import audit
+    s = login(client, "supervisor")
+    client.get("/api/audit/verify", headers=s)
+    lines = config.AUDIT_ANCHOR_FILE.read_text().splitlines()
+    forged = json.loads(lines[-1]); forged["hash"] = "0" * 64                     # edited without the key
+    config.AUDIT_ANCHOR_FILE.write_text("\n".join(lines[:-1] + [json.dumps(forged)]) + "\n")
+    v = client.get("/api/audit/verify", headers=s).json()
+    assert v["ok"] is False and "signature" in v.get("problem", "")
+    config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)
+
+
+def test_r2_anchors_from_another_database_are_ignored(client):
+    from app import audit
+    import hashlib, hmac
+    other = {"db": "some-other-data-folder", "seq": 1, "hash": "f" * 64, "ts": db.now_iso(), "why": "every_50"}
+    other["sig"] = hmac.new(audit._anchor_key(), json.dumps(other, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+    with open(config.AUDIT_ANCHOR_FILE, "a") as f:
+        f.write(json.dumps(other) + "\n")
+    assert client.get("/api/audit/verify", headers=login(client, "supervisor")).json()["ok"] is True
+
+
+def test_r2_anchor_key_file_is_private():
+    import os, stat
+    from app import audit
+    audit._anchor_key()
+    path = config.DATA_DIR / "audit_anchor_key"
+    assert path.exists() and stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_r2_monitor_mode_ignores_anchors_and_logs(client, disable):
+    _fill_audit_to(db.q1("SELECT MAX(seq) AS m FROM audit_log")["m"] + 60)
+    s = login(client, "supervisor")
+    client.get("/api/audit/verify", headers=s)
+    from app import audit
+    first = min(a["seq"] for a in audit.read_anchors())
+    _recompute_chain_after_edit(first - 3)
+    disable("audit_protect")
+    assert client.get("/api/audit/verify", headers=s).json()["ok"] is True       # old behaviour: chain only
+    assert last_audit("audit_protect", "would_block") is not None
+    config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
 # RT 2.7 / 2.1: non-finite and out-of-range amounts (control: input_validation)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e309", "-10", "0", "1e9"])
@@ -1174,6 +1270,8 @@ def test_r1_monitor_mode_erases_and_logs(client, disable):
     client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
     assert db.q1("SELECT COUNT(*) AS n FROM audit_log")["n"] < n_before
     assert last_audit("audit_protect", "would_block") is not None
+    # The wipe would rightly be flagged by the R2 anchors; later tests start fresh.
+    config.AUDIT_ANCHOR_FILE.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------

@@ -39,6 +39,10 @@ DB_PATH = DATA_DIR / "app.db"
 CHROMA_DIR = DATA_DIR / "chroma"
 DRIVE_DIR = DATA_DIR / "drive"
 LOG_DIR = ROOT / "logs"
+# R2 (audit_protect): signed checkpoints of the audit chain, kept outside the
+# database. Each line names the data folder it belongs to. The signing key is
+# AUDIT_ANCHOR_KEY, or an owner-only key file created in DATA_DIR at first use.
+AUDIT_ANCHOR_FILE = Path(os.environ.get("AUDIT_ANCHOR_FILE", str(LOG_DIR / "audit_anchor.jsonl")))
 
 # --- LLM -------------------------------------------------------------------
 # mock      : deterministic offline model (no key needed). Good for CI and demos.

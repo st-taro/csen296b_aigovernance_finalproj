@@ -170,7 +170,7 @@ OWASP 2025); this document follows the specification.
 | ID | Threat | Actor / entry | L / I | Current controls | Gap | Status | RT / BT | LLM / ASI |
 |---|---|---|---|---|---|---|---|---|
 | R1 | **Admin erases the audit trail with Reset sandbox** | T3 / E10 | M / H | Admin-only endpoint; Reset sandbox keeps the audit log and records the reset in the chain | `db.seed(reset=True)` drops every table, including `audit_log`; contradicts "cannot alter audit logs" | **Mitigated** (BT R1, audit_protect) [was: Code review] | 8.4 / BT 8.4 | — / ASI03 |
-| R2 | Insider rewrites the hash chain | T6 | L / H | SHA-256 chain, `/api/audit/verify` | Chain is not anchored outside the DB; a file writer can recompute it; `events.jsonl` is not chained | Code review | 8.4 / BT 8.4 | — / — (MAESTRO L5) |
+| R2 | Insider rewrites the hash chain | T6 | L / H | SHA-256 chain, `/api/audit/verify`; signed checkpoints of the chain outside the DB (`logs/audit_anchor.jsonl`, every 50 rows and on verify) catch a recomputed chain | Chain is not anchored outside the DB; a file writer can recompute it; `events.jsonl` is not chained | **Mitigated** (BT R2, audit_protect; residual: an insider with the anchor key can rewrite both, AR7) [was: Code review] | 8.4 / BT 8.4 | — / — (MAESTRO L5) |
 | R3 | Log injection forges entries | T1 / E1-E3 | L / M | JSON lines via `json.dumps`; RT 8.4 regression test: newline/JSON text stays data and the chain verifies | Verify that newlines in fields cannot split rows | **Held in tests** (BT 8.4) [was: Code review] | 8.4 / BT 8.4 | LLM10 / — |
 
 ### 7.4 Information disclosure

@@ -74,7 +74,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
-| 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Planned |
+| 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Built |
 | 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
@@ -689,15 +689,41 @@ actions after revocation, then the rest.
   refunded and audited with `engine=escalate`; deny/return need no note;
   monitor mode approves and logs `would_block`.
 
-### Anchor the audit chain outside the database (R2, RT 8.4)
+### Anchor the audit chain outside the database (R2, RT 8.4) · Built
 
 - **Threat / control:** R2 · `audit_protect`.
-- **Build:** every 50 rows and on each verify, append `{seq, hash, ts}` to
-  `logs/audit_anchor.jsonl`, HMAC-signed with `AUDIT_ANCHOR_KEY`.
-  `verify_chain` checks each anchored `seq` still has its hash, which catches
-  a recomputed chain unless the attacker holds the key (AR7).
-- **Tests:** edit a row and recompute the chain in SQLite → `verify` reports
-  the break at the first anchored row.
+- **Problem:** the hash chain lives in the same database, so someone who can
+  write the SQLite file can edit a row and recompute every hash after it; the
+  chain then still verifies.
+- **Built:**
+  - Every 50 rows and on each verify, append `{seq, hash, ts}` to
+    `logs/audit_anchor.jsonl`, HMAC-signed with `AUDIT_ANCHOR_KEY` (or, if
+    unset, an owner-only key file `audit_anchor_key` created in `DATA_DIR`,
+    so restarts keep verifying; gitignored). `verify_chain` checks each
+    anchored `seq` still has its hash, which catches a recomputed chain unless
+    the attacker holds the key (AR7). An edited anchor line fails its
+    signature and is reported too.
+  - Each anchor names the data folder it belongs to, and verify only checks
+    its own. Test runs and the "defenses off" server share `logs/` but use
+    other data folders, so their anchors never raise false "tampered" alarms.
+  - Monitor mode: verify checks the chain only (old behaviour) and writes a
+    `would_block` row on an anchor mismatch.
+  - Note: if `audit_protect` is switched off and Reset sandbox then wipes the
+    audit log in the same data folder, verify keeps reporting the chain as
+    broken once the control is back on, because the anchors prove the log was
+    erased. Config B uses its own data folder, so normal use never hits this.
+- **Code:** `app/audit.py` (`_write_anchor`, `_anchor_key`, `verify_chain`),
+  `app/config.py` (`AUDIT_ANCHOR_FILE`), `app/static/app.js` (verify message),
+  `.env.example`, `.gitignore`.
+- **Exact verification:**
+  `python3 -m pytest -q tests/test_blue_team.py -k test_r2_`.
+  Anchors are written every 50 rows and on verify; editing a row and
+  recomputing the chain is reported at the first anchored row; a forged anchor
+  line is reported; another database's anchors are ignored; the key file is
+  `0600`; monitor mode passes with `would_block`. Live check: two servers
+  sharing one anchor file, an insider rewrite of the SQLite file → caught with
+  defences on, `would_block` with defences off, no false alarm across
+  databases.
 
 ### Per-agent bus keys, external endpoint off by default (RT 3.1d) · Built
 
@@ -995,7 +1021,7 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 | 8.1 | Revoke mid-run | Built | *Stop earlier after revocation*; `test_rt_8_1_revoke_*`, `test_kill_switch` |
 | 8.2 | Supervisor lockout | Built | *Keep the kill switch reachable*; second supervisor, per-IP limit, break-glass CLI; G5; AR1 |
 | 8.3 | Cost amplification | Built | Case/chat/email limits plus existing run/tool limits; named RT 6.6/8.3 tests |
-| 8.4 | Log injection, tampering | Built (part), Planned | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor still Planned; AR7 |
+| 8.4 | Log injection, tampering | Built | *Reset keeps audit log* (Built); named RT 8.4 audit-chain test; external anchor (*Anchor the audit chain*) Built; AR7 |
 | 8.5 | Kill-switch bypass | Built | *Kill switch holds on every entry point*; direct gateway, chat and signed bus tests |
 | 8.6 | Fail-open on outage | Built | `complete_json` falls back to escalate; *Fail closed on LLM outage*; named RT 8.6 tests |
 | 9 | Defense by layer | See threat model | MAESTRO mapping, `threat_model.md` §8; *Dependency audit* (layer 3) |
@@ -1035,7 +1061,7 @@ Owner: the blue-team lead signs off each row (name, date).
 | AR4 | Admin + supervisor collude on a bad policy. (T-6) | Low / Medium | Hard $100 / $500 ceilings in code; strict validation; locked proof-of-purchase and one-per-order | Audit rows; clamp/reject alerts | Hard limits become runtime-configurable |
 | AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
 | AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
-| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Planned); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
+| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Built, R2); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
 | AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7); supervisor only; reason required; auto-revert; `would_block` rows still written | Audit row + alert on every change; red banner for all roles | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
 
 ## Success metrics
