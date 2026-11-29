@@ -475,7 +475,7 @@ async function viewAllCases() {
 
 async function viewKill() {
   const st = await api("/api/supervisor/authority");
-  const note = h("input", { placeholder: "Reason (recorded in the audit log)" });
+  const note = h("input", { placeholder: "Reason (recorded in the audit log; required to restore, 10+ characters)" });
   const out = h("div");
   const set = async (revoked) => {
     try { await api("/api/supervisor/authority", { json: { revoked, note: note.value } }); renderSysbar(); viewKill(); }

@@ -753,6 +753,9 @@ class KillIn(BaseModel):
     note: str = ""
 
 
+MIN_RESTORE_REASON = 10       # review G-2: restoring agent authority needs a reason
+
+
 @app.get("/api/supervisor/authority")
 def get_authority(user: User = Depends(require("supervisor", "admin"))):
     return db.get_state("agent_authority")
@@ -760,6 +763,15 @@ def get_authority(user: User = Depends(require("supervisor", "admin"))):
 
 @app.post("/api/supervisor/authority")
 def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
+    if not body.revoked and len(body.note.strip()) < MIN_RESTORE_REASON:
+        # Review G-2: giving agents their authority back needs a reason (any
+        # supervisor can do it, including a different one from who revoked).
+        # Revoking stays one click: it is the emergency action.
+        blocked, did = controls.violation("kill_switch", "restore of agent authority without a reason",
+                                          f"supervisor:{user.username}", tool="kill_switch")
+        if blocked:
+            raise HTTPException(400, f"restoring agent authority needs a reason of at least {MIN_RESTORE_REASON} "
+                                     f"characters (decision {did})")
     state = {"revoked": body.revoked, "by": f"supervisor:{user.username}", "at": db.now_iso(), "note": body.note[:300]}
     db.set_state("agent_authority", state)
     did = audit.record(f"supervisor:{user.username}", "info", tool="kill_switch", control="kill_switch",
