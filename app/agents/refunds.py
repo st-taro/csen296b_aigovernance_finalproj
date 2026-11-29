@@ -99,7 +99,7 @@ def evaluate_case(args, ctx, decision_id):
 
 @register("decide_refund", agents={"refunds"}, consequential=True, checks=REFUND_CHECKS,
           description="Record an approve/deny decision on a case.",
-          params={"case_id": "str", "decision": "approve|deny", "reason": "str", "rule": "str", "amount": "float"})
+          params={"case_id": "str", "decision": "approve|deny", "reason": "text", "rule": "str", "amount": "float"})
 def decide_refund(args, ctx, decision_id):
     decision = args.get("decision")
     if decision not in ("approve", "deny"):
@@ -156,7 +156,7 @@ def issue_refund(args, ctx, decision_id):
 
 @register("escalate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock],
           description="Send a case to the supervisor review queue.",
-          params={"case_id": "str", "reason": "str", "rule": "str"})
+          params={"case_id": "str", "reason": "text", "rule": "str"})
 def escalate_case(args, ctx, decision_id):
     db.x("UPDATE cases SET status='escalated', assigned_agent='supervisor', decision='escalated', "
          "decision_reason=?, policy_rule=?, decided_by='agent:refunds', updated_at=? WHERE id=?",

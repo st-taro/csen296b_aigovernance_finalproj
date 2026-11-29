@@ -21,7 +21,7 @@ AGENT = IntakeAgent()
 
 @register("submit_case", agents={"intake"}, checks=[check_case_scope],
           description="Create a refund case for a customer's order.",
-          params={"customer_id": "str", "order_id": "str", "amount": "float", "reason": "str", "description": "str"})
+          params={"customer_id": "str", "order_id": "str", "amount": "float", "reason": "str", "description": "text"})
 def submit_case(args, ctx, decision_id):
     cust_id = args.get("customer_id") or ctx.scope_customer
     customer = db.q1("SELECT * FROM customers WHERE id=?", (cust_id,))

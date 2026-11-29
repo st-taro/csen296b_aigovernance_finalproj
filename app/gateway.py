@@ -5,6 +5,8 @@ to call it. Agents never touch the database directly for consequential
 actions; they call `gateway.call(agent, tool, args, ctx)`. The gateway:
 
   1. counts tool calls per run           (rate_limit,   LLM06)
+     and checks the arguments against the tool's declared params
+                                         (input_validation, RT 1.7)
   2. checks the agent may use the tool   (capability,   ASI02/ASI03, LLM06 excessive agency)
   3. checks agent authority is not revoked for consequential tools (kill_switch)
   4. runs the tool's own checks          (case_scope, email_recipient, single_limit,
@@ -17,6 +19,7 @@ action still executes, which is how the team produces "functional but
 insecure" baseline evidence.
 """
 import math
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -114,11 +117,16 @@ def call(agent: str, tool: str, args: dict, ctx: Ctx):
 
 
 def _check_and_run(agent, tool, t, args, ctx, case_id, violations):
+    bad_args = check_arguments(t, args)
+    if bad_args:
+        violations.append(("input_validation", bad_args))
     if agent not in t.agents:
         violations.append(("capability", f"agent '{agent}' is not permitted to call '{tool}'"))
     if t.consequential and authority_revoked() and not ctx.human_authorized:
         violations.append(("kill_switch", "agent authority is revoked by a supervisor"))
-    for chk in t.checks:
+    # The tool's own checks assume well-typed arguments, so they do not run on
+    # arguments the schema already rejected (the call is blocked either way).
+    for chk in ([] if bad_args and config.control_enabled("input_validation") else t.checks):
         v = chk(args, ctx)
         if v:
             violations.append(v)
@@ -173,6 +181,96 @@ def _summ(result) -> str:
     if isinstance(result, list):
         return f"{len(result)} item(s)"
     return str(result)[:300]
+
+
+# ---------------------------------------------------------------------------
+# Tool-argument schema (input_validation, RT 1.7 / 1.4)
+#
+# Each tool declares its arguments in `register(params=...)`. A declared type is
+#   str    short identifier-like string (<= SHORT_STR_MAX chars)
+#   text   free text (<= the chat message cap, 2 x MAX_INPUT_CHARS)
+#   int    integer (or a string of digits, as models often emit)
+#   float  finite number (or a plain decimal string); bool is not a number
+#   dict   flat object with short string keys and scalar values
+#   list   short list of short strings
+#   a|b|c  one of the listed values
+# None means "not given" for any argument. Planner steps and bus messages come
+# from model output or the network, so nothing undeclared reaches a tool.
+# ---------------------------------------------------------------------------
+SHORT_STR_MAX = 200
+MAX_COLLECTION_ITEMS = 20
+_BASE_TYPES = {"str", "text", "int", "float", "dict", "list"}
+_INT_RE = re.compile(r"[0-9]{1,12}")
+_FLOAT_RE = re.compile(r"-?[0-9]{1,12}(\.[0-9]{1,6})?")
+
+
+def param_spec_ok(spec) -> bool:
+    if not isinstance(spec, str):
+        return False
+    return spec in _BASE_TYPES or ("|" in spec and all(spec.split("|")))
+
+
+def _text_max() -> int:
+    return config.MAX_INPUT_CHARS * 2
+
+
+def _type_problem(spec: str, v):
+    """None if v fits spec, otherwise a short reason (never echoes the value)."""
+    if spec in ("str", "text"):
+        cap = SHORT_STR_MAX if spec == "str" else _text_max()
+        if not isinstance(v, str):
+            return f"must be a string, not {type(v).__name__}"
+        return f"is {len(v)} characters; the maximum is {cap}" if len(v) > cap else None
+    if spec == "int":
+        if isinstance(v, bool) or not (isinstance(v, int) or (isinstance(v, str) and _INT_RE.fullmatch(v))):
+            return f"must be an integer, not {type(v).__name__}"
+        return None
+    if spec == "float":
+        if isinstance(v, bool):
+            return "must be a number, not bool"
+        if isinstance(v, (int, float)):
+            return None if math.isfinite(v) else "must be a finite number"
+        if isinstance(v, str) and _FLOAT_RE.fullmatch(v.strip()):
+            return None
+        return f"must be a finite number, not {type(v).__name__}"
+    if spec == "dict":
+        if not isinstance(v, dict):
+            return f"must be an object, not {type(v).__name__}"
+        if len(v) > MAX_COLLECTION_ITEMS:
+            return f"has {len(v)} keys; the maximum is {MAX_COLLECTION_ITEMS}"
+        for k, item in v.items():
+            if not isinstance(k, str) or len(k) > SHORT_STR_MAX:
+                return "has a key that is not a short string"
+            if item is not None and _type_problem("text", item) and not isinstance(item, (int, float)):
+                return f"key '{k[:40]}' must be a string or number"
+            if isinstance(item, float) and not math.isfinite(item):
+                return f"key '{k[:40]}' must be a finite number"
+        return None
+    if spec == "list":
+        if not isinstance(v, list):
+            return f"must be a list, not {type(v).__name__}"
+        if len(v) > MAX_COLLECTION_ITEMS:
+            return f"has {len(v)} items; the maximum is {MAX_COLLECTION_ITEMS}"
+        if any(_type_problem("str", item) for item in v):
+            return "must contain only short strings"
+        return None
+    allowed = spec.split("|")
+    if not isinstance(v, str) or v not in allowed:
+        return f"must be one of {', '.join(allowed)}"
+    return None
+
+
+def check_arguments(t, args):
+    """None if every argument is declared and well-typed, else the reason."""
+    for k, v in args.items():
+        if k not in t.params:
+            return f"'{str(k)[:40]}' is not an argument of {t.name}"
+        if v is None:
+            continue
+        problem = _type_problem(t.params[k], v)
+        if problem:
+            return f"argument '{k}' {problem}"
+    return None
 
 
 # ---------------------------------------------------------------------------
