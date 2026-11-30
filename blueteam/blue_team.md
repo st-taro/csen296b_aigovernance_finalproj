@@ -1245,6 +1245,9 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Admins don't see case PII (RT 5.4), round 5 | `/api/audit` and `/logs` (admin-readable) still held case descriptions, contact emails and customer names (tool arguments and reasons). | For admins, arguments are hidden and addresses and names masked in those rows and in the case-detail audit trail; monitor mode logs `would_block`. Supervisors unchanged. |
 | Keep the kill switch reachable (RT 8.2), round 5 | An unknown username answered ~15x faster than a real one (no password hash), revealing which staff usernames exist. | A dummy PBKDF2 hash for unknown usernames. |
 | No unauthenticated recon (RT 5.3) + Defense switch (AR8), round 5 | With the switch off, `recon_auth` was in monitor mode too: anonymous `/api/system` and `/health` showed every visitor that all defenses were off and until when. | `recon_auth` is exempt from the runtime switch, like `kill_switch`; it still follows the startup settings. |
+| Supervisor decisions and re-run (T-10, RT 8.1), round 4 (F-1, F-2, F-7) | A supervisor could deny or return a case the agent had already **refunded**: the case said `denied`/`returned` while the refund and the credit stayed, and the customer got an "update" email. A supervisor could also re-decide an agent-denied case (second denial email), and re-run any open case, which re-sent the decision email. | New control `case_state`: a refunded, denied or returned case is not decided, escalated or re-run again (409 at the API; `decide_refund` and `escalate_case` blocked at the gateway); re-run only for `on_hold`. |
+
+Round 4 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
 
 ## Coverage
 

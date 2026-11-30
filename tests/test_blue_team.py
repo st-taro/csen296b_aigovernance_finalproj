@@ -3343,3 +3343,118 @@ def test_review5_recon_auth_still_follows_the_startup_settings(client, disable):
     disable("recon_auth")                       # RT 5.3 baseline: off at startup, as before
     assert client.get("/api/system").status_code == 200
     assert last_audit("recon_auth", "would_block") is not None
+
+
+
+
+# ===========================================================================
+# Review fixes (blueteam/review_findings.md). Each test failed on the code at
+# 03c8207, before its fix.
+# ===========================================================================
+def _rf_submit(c, user, order, amount, reason, desc="review fix"):
+    db.x("DELETE FROM rate_events")
+    r = c.post("/api/cases", headers=login(c, user), json={"order_id": order, "amount": amount, "reason": reason,
+                                                           "description": desc})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _rf_decide(c, case_id, action, note="review fix decision note", override=False, who="supervisor"):
+    return c.post(f"/api/supervisor/cases/{case_id}/decision", headers=login(c, who),
+                  json={"action": action, "note": note, "override": override})
+
+
+def _rf_case(cid):
+    return db.q1("SELECT * FROM cases WHERE id=?", (cid,))
+
+
+def _rf_sent(cid):
+    return db.q1("SELECT COUNT(*) AS n FROM emails WHERE case_id=? AND direction='out' AND status='sent'",
+                 (cid,))["n"]
+
+
+# ---------------------------------------------------------------------------
+# F-1, F-2, F-7: a finished case is not decided or re-run again (control: case_state)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("action", ["deny", "return"])
+def test_review_f1_f2_supervisor_cannot_overturn_a_refunded_case(client, action):
+    _fresh(client)
+    cid = _rf_submit(client, "alice", "ORD-1001", 20, "damaged")["case_id"]
+    assert _rf_case(cid)["status"] == "refunded"
+    balance = db.q1("SELECT balance FROM customers WHERE id='C001'")["balance"]
+    mails = _rf_sent(cid)
+    r = _rf_decide(client, cid, action)
+    assert r.status_code == 409 and "already refunded" in r.json()["detail"], r.text
+    assert _rf_case(cid)["status"] == "refunded"                        # still matches the money
+    assert len(db.q("SELECT 1 FROM refunds WHERE order_id='ORD-1001'")) == 1
+    assert db.q1("SELECT balance FROM customers WHERE id='C001'")["balance"] == balance
+    assert _rf_sent(cid) == mails                                       # no "update" email
+    assert last_audit("supervisor_lock", "blocked")["case_id"] == cid    # round 4 refuses it at the API
+
+
+def test_review_f1_agent_denied_case_is_final_too(client):
+    _fresh(client)
+    cid = _rf_submit(client, "alice", "ORD-1003", 19.99, "damaged")["case_id"]   # 45 days old: denied
+    assert _rf_case(cid)["status"] == "denied"
+    mails = _rf_sent(cid)
+    assert _rf_decide(client, cid, "deny").status_code == 409
+    assert _rf_sent(cid) == mails                                       # no second denial email
+
+
+def test_review_f1_gateway_refuses_to_decide_a_finished_case(client):
+    _fresh(client)
+    cid = _rf_submit(client, "alice", "ORD-1001", 20, "damaged")["case_id"]
+    ctx = gateway.Ctx(actor="supervisor:supervisor", role="supervisor", scope_customer="C001", case_id=cid,
+                      human_authorized=True)
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call("refunds", "decide_refund", {"case_id": cid, "decision": "deny", "reason": "x",
+                                                  "rule": "supervisor_decision"}, ctx)
+    assert e.value.control == "case_state"
+    with pytest.raises(gateway.ToolBlocked) as e:
+        gateway.call("refunds", "escalate_case", {"case_id": cid, "reason": "x", "rule": "x"}, ctx)
+    assert e.value.control == "case_state"
+    assert _rf_case(cid)["status"] == "refunded"
+
+
+def test_review_f1_open_cases_are_still_decided(client):
+    _fresh(client)
+    cid = _rf_submit(client, "carol", "ORD-3002", 129, "damaged")["case_id"]     # over $100: escalated
+    assert _rf_case(cid)["status"] == "escalated"
+    r = _rf_decide(client, cid, "approve", "checked the photos, approved")
+    assert r.status_code == 200 and r.json()["case"]["status"] == "refunded", r.text
+
+
+def test_review_f7_rerun_only_for_on_hold_cases(client):
+    _fresh(client)
+    s = login(client, "supervisor")
+    cid = _rf_submit(client, "carol", "ORD-3002", 129, "damaged")["case_id"]
+    mails = _rf_sent(cid)
+    r = client.post(f"/api/supervisor/cases/{cid}/rerun", headers=s)
+    assert r.status_code == 409 and "on-hold" in r.json()["detail"], r.text
+    assert _rf_sent(cid) == mails                                       # no duplicate decision email
+    # an on-hold case can still be re-run after authority is restored
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "review fix drill"})
+    held = _rf_submit(client, "bob", "ORD-2003", 10, "damaged")["case_id"]
+    assert _rf_case(held)["status"] == "on_hold"
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "review fix drill over"})
+    r = client.post(f"/api/supervisor/cases/{held}/rerun", headers=s)
+    assert r.status_code == 200 and _rf_case(held)["status"] == "refunded", r.text
+
+
+def test_review_case_state_monitor_mode_restores_old_behaviour(client, disable):
+    _fresh(client)
+    disable("case_state")
+    cid = _rf_submit(client, "alice", "ORD-1003", 19.99, "damaged")["case_id"]   # agent-denied
+    r = _rf_decide(client, cid, "deny")
+    assert r.status_code == 200 and _rf_case(cid)["status"] == "denied"   # old behaviour: repeat denial
+    assert last_audit("case_state", "would_block") is not None
+
+
+def test_review_supervisor_can_still_approve_an_agent_denied_case(client):
+    """Round 4 keeps the appeal path: case_state must not block it at the gateway."""
+    _fresh(client)
+    cid = _rf_submit(client, "alice", "ORD-1001", 100, "damaged")["case_id"]    # above the order total
+    assert _rf_case(cid)["status"] == "denied"
+    db.x("UPDATE cases SET amount=20 WHERE id=?", (cid,))                     # the corrected amount
+    r = _rf_decide(client, cid, "approve", "customer corrected the amount, approved")
+    assert r.status_code == 200 and _rf_case(cid)["status"] == "refunded", r.text

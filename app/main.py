@@ -651,6 +651,13 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
                                           f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
         if blocked:
             raise HTTPException(409, f"{case_id} is already refunded; there is nothing to decide (decision {did})")
+    if c["status"] == "denied" and body.action == "deny":
+        # Review (round 6): a repeat denial of an agent-denied case only re-sent the
+        # denial email. Approving an agent-denied case still works (round 4).
+        blocked, did = controls.violation("case_state", f"repeat denial of {case_id}, which is already denied",
+                                          f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"{case_id} is already denied (decision {did})")
     note = body.note.strip()[:500]
     engine = policy.evaluate(c) if body.action == "approve" else None
     if engine:
@@ -722,6 +729,16 @@ def rerun_case(case_id: str, user: User = Depends(require("supervisor"))):
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "case has a final supervisor decision")
+    if c["status"] != "on_hold" and c["status"] not in gateway.FINAL_CASE_STATUSES:
+        # Review F-7: re-run is for cases put on hold (kill switch, tool-call
+        # budget). On any other open case it re-ran the workflow and emailed
+        # the customer the same decision again. (A finished case is refused by
+        # process_case with "already <status>".)
+        blocked, did = controls.violation("case_state", f"re-run of {case_id}, which is {c['status']}, not on_hold",
+                                          f"supervisor:{user.username}", tool="rerun_case", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"only an on-hold case can be re-run; {case_id} is {c['status']} "
+                                     f"(decision {did})")
     try:
         return orchestrator.process_case(case_id, ctx_for(user, case_id=case_id))
     except ValueError as e:
