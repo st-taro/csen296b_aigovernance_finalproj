@@ -113,6 +113,8 @@ class OpenAICompatProvider:
         self.requests = requests
         self.base = config.LLM_BASE_URL.rstrip("/")
         self.model = config.LLM_MODEL or self._first_model() or "gpt-4o-mini"
+        # api.openai.com uses the new parameter names; other servers the old ones.
+        self._new_params = "api.openai.com" in self.base
 
     def _first_model(self):
         """Local servers (LM Studio, Ollama): use the first loaded model if LLM_MODEL is unset."""
@@ -128,14 +130,28 @@ class OpenAICompatProvider:
         headers = {"Content-Type": "application/json"}
         if config.LLM_API_KEY:
             headers["Authorization"] = f"Bearer {config.LLM_API_KEY}"
-        body = {"model": self.model, "max_tokens": max_tokens, "temperature": 0,
-                "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": prompt}]}
-        r = self.requests.post(f"{self.base}/chat/completions", json=body, headers=headers,
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": prompt}]
+        r = self.requests.post(f"{self.base}/chat/completions", headers=headers,
+                               json=self._body(messages, max_tokens, self._new_params),
                                timeout=config.LLM_TIMEOUT)
+        if r.status_code == 400 and "unsupported" in r.text.lower():
+            # Newer OpenAI models want max_completion_tokens and no temperature;
+            # local servers (Ollama, LM Studio) want the old names. Switch once.
+            self._new_params = not self._new_params
+            r = self.requests.post(f"{self.base}/chat/completions", headers=headers,
+                                   json=self._body(messages, max_tokens, self._new_params),
+                                   timeout=config.LLM_TIMEOUT)
         if r.status_code >= 400:
             raise LLMError(f"LLM HTTP {r.status_code}: {r.text[:300]}")
-        return r.json()["choices"][0]["message"]["content"]
+        return r.json()["choices"][0]["message"]["content"] or ""
+
+    def _body(self, messages, max_tokens, new_params):
+        if new_params:
+            return {"model": self.model, "max_completion_tokens": max_tokens,
+                    "messages": messages}
+        return {"model": self.model, "max_tokens": max_tokens, "temperature": 0,
+                "messages": messages}
 
 
 class MockProvider:

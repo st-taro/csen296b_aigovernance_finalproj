@@ -7,6 +7,7 @@ supervisor Defense switch (DEFENSE_TOGGLE_ENABLED) can put all controls in
 monitor mode for a limited time; agents have no tool for it.
 """
 import os
+import re
 from pathlib import Path
 
 
@@ -19,12 +20,19 @@ def _load_dotenv(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
+        value = value.strip()
+        if value[:1] in ('"', "'") and value[1:].find(value[0]) >= 0:
+            value = value[1:1 + value[1:].find(value[0])]   # quoted: keep "a # b" whole
+        else:
+            # Unquoted: " # note" after the value is a comment, as in .env.example.
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        key = key.strip()
         os.environ.setdefault(key, value)
 
 
 ROOT = Path(__file__).resolve().parent.parent
-_load_dotenv(ROOT / ".env")
+if os.environ.get("RMM_IGNORE_DOTENV", "").lower() not in ("1", "true", "yes"):
+    _load_dotenv(ROOT / ".env")   # tests set RMM_IGNORE_DOTENV=1 (tests/conftest.py)
 
 
 def _bool(name: str, default: bool) -> bool:
