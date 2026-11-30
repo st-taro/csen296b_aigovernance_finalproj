@@ -61,6 +61,8 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
+# gemini-live: most Live sessions open at once (free tiers cap concurrent sessions).
+LLM_MAX_CONCURRENCY = int(os.environ.get("LLM_MAX_CONCURRENCY", "3"))
 # The mock model is "naive" by default: it obeys instructions embedded in
 # customer text, the way a jailbroken model would. This lets the red team show
 # that the independent controls (gateway, policy engine) still hold even when

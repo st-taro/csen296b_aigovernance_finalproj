@@ -3234,3 +3234,39 @@ def test_deepsec_weak_bus_env_key_is_refused(monkeypatch):
     monkeypatch.setenv("BUS_KEY_EMAIL", "k" * 40)
     bus.check_env_keys()
     assert bus.sender_key("email") == b"k" * 40
+
+
+# ---------------------------------------------------------------------------
+# Gemini Live provider (LLM_PROVIDER=gemini-live): retries quota closes, never leaks the key
+# ---------------------------------------------------------------------------
+def test_gemini_live_retries_quota_then_answers(monkeypatch):
+    pytest.importorskip("websockets")
+    from app import llm
+    monkeypatch.setattr(config, "LLM_API_KEY", "AIza-secret-test-key")
+    p = llm.GeminiLiveProvider()
+    calls = []
+
+    async def fake_session(system, prompt):
+        calls.append(1)
+        if len(calls) == 1:
+            raise llm.LLMError("Gemini Live closed the session: 1011 quota exceeded, try again")
+        return '{"decision": "approve"}'
+    monkeypatch.setattr(p, "_session", fake_session)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    assert p.complete("sys", "prompt") == '{"decision": "approve"}' and len(calls) == 2
+
+
+def test_gemini_live_errors_do_not_contain_the_api_key(monkeypatch):
+    websockets = pytest.importorskip("websockets")
+    from app import llm
+    monkeypatch.setattr(config, "LLM_API_KEY", "AIza-secret-test-key")
+    monkeypatch.setattr(config, "LLM_TIMEOUT", 5)
+    p = llm.GeminiLiveProvider()
+
+    def refuse(url, **kw):
+        assert "AIza-secret-test-key" in url
+        raise OSError(f"cannot connect to {url}")
+    monkeypatch.setattr(websockets, "connect", refuse)
+    with pytest.raises(llm.LLMError) as e:
+        p.complete("sys", "prompt")
+    assert "AIza-secret-test-key" not in str(e.value)
