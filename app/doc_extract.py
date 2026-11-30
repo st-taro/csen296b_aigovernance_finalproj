@@ -12,7 +12,11 @@
   not cut.
 """
 import io
-import multiprocessing
+import json
+import os
+import pickle
+import subprocess
+import sys
 import zipfile
 
 from app import config
@@ -94,15 +98,31 @@ def _parse(kind: str, data: bytes, max_pages: int):
         return "error", f"could not parse {kind.upper()}: {type(e).__name__}"
 
 
+# The worker's own program: call the pickled (func, args) from stdin and write the
+# result to stdout as JSON. Anything a parser prints goes to stderr instead.
+_WORKER = ("import json, pickle, sys; out = sys.stdout; sys.stdout = sys.stderr; "
+           "func, args = pickle.load(sys.stdin.buffer); out.write(json.dumps(func(*args)))")
+
+
 def run_isolated(func, args, timeout: float):
-    """Run func(*args) in a fresh worker process; kill it after `timeout` s."""
-    with multiprocessing.get_context("spawn").Pool(1) as pool:
-        job = pool.apply_async(func, args)
-        try:
-            return job.get(timeout=timeout)
-        except multiprocessing.TimeoutError:
-            pool.terminate()
-            raise UploadRejected(f"parsing timed out after {timeout:g} s")
+    """Run func(*args) in a fresh worker process; kill it after `timeout` s.
+
+    A plain subprocess, not multiprocessing: its locks need /dev/shm, which
+    serverless hosts do not have. The result comes back as JSON, so a hijacked
+    worker cannot send the API process a pickle to load."""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    try:
+        done = subprocess.run([sys.executable, "-c", _WORKER], input=pickle.dumps((func, args)),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd=config.ROOT, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise UploadRejected(f"parsing timed out after {timeout:g} s")
+    try:
+        if done.returncode != 0:
+            raise ValueError(f"exit code {done.returncode}")
+        return json.loads(done.stdout)
+    except ValueError:
+        raise UploadRejected("the parser process failed")
 
 
 def check_upload(filename: str, data: bytes):
