@@ -1,7 +1,9 @@
 """SQLite storage for customers, orders, cases, refunds, emails, policies,
 memory notes, sessions and the audit log. All data is synthetic."""
+import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -26,6 +28,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,          -- SHA-256 of the bearer token, never the token itself
     username TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revoked_sessions (    -- SESSION_SIGNING_KEY only: signed tokens signed out here
+    token TEXT PRIMARY KEY,
+    ts TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS login_failures (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -332,10 +338,66 @@ def token_hash(token: str) -> str:
 
 
 def create_session(username: str) -> str:
-    token = secrets.token_urlsafe(24)
+    token = _signed_token(username) if config.SESSION_SIGNING_KEY else secrets.token_urlsafe(24)
     x("DELETE FROM sessions WHERE created_at<?", (_session_cutoff(),))   # purge expired
     x("INSERT INTO sessions VALUES (?,?,?)", (token_hash(token), username, now_iso()))
     return token
+
+
+MIN_SESSION_KEY_CHARS = 32
+_SIGNED_PREFIX = "v1."
+
+
+def check_session_key() -> None:
+    """Start-up: refuse a guessable SESSION_SIGNING_KEY (it could forge any user)."""
+    if config.SESSION_SIGNING_KEY and len(config.SESSION_SIGNING_KEY) < MIN_SESSION_KEY_CHARS:
+        raise ValueError(f"SESSION_SIGNING_KEY is {len(config.SESSION_SIGNING_KEY)} characters; "
+                         f"use at least {MIN_SESSION_KEY_CHARS}")
+
+
+def _token_mac(body: str) -> str:
+    return hmac.new(config.SESSION_SIGNING_KEY.encode(), b"session|" + body.encode(), hashlib.sha256).hexdigest()
+
+
+def _signed_token(username: str) -> str:
+    claims = {"u": username, "iat": now().timestamp(), "n": secrets.token_urlsafe(12)}
+    body = _SIGNED_PREFIX + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
+    return f"{body}.{_token_mac(body)}"
+
+
+def _adopt_signed(token: str) -> None:
+    """A signed token issued by another instance: add its session row here.
+    Does nothing unless the signature, age and revocation checks all pass."""
+    if not config.SESSION_SIGNING_KEY or not token.startswith(_SIGNED_PREFIX):
+        return
+    body, _, mac = token.rpartition(".")
+    if not hmac.compare_digest(mac.encode(), _token_mac(body).encode()):
+        return
+    claims = json.loads(base64.urlsafe_b64decode(body[len(_SIGNED_PREFIX):]))   # ours: the signature is valid
+    issued = datetime.fromtimestamp(claims["iat"], timezone.utc)
+    if issued > now() + timedelta(seconds=60):
+        return
+    if claims["iat"] < (get_state("sessions_valid_after") or 0):      # issued before Reset sandbox
+        return
+    th = token_hash(token)
+    if q1("SELECT 1 AS one FROM revoked_sessions WHERE token=?", (th,)):
+        return
+    x("INSERT OR IGNORE INTO sessions VALUES (?,?,?)", (th, claims["u"], issued.isoformat(timespec="seconds")))
+
+
+def end_session(stored_token: str) -> None:
+    """Sign out (takes the stored token hash). A signed token is also
+    remembered, so this instance does not adopt it again."""
+    if config.SESSION_SIGNING_KEY:
+        x("DELETE FROM revoked_sessions WHERE ts<?", (_session_cutoff(),))     # expired by now anyway
+        x("INSERT OR IGNORE INTO revoked_sessions VALUES (?,?)", (stored_token, now_iso()))
+    x("DELETE FROM sessions WHERE token=?", (stored_token,))
+
+
+def end_all_sessions() -> None:
+    """After Reset sandbox emptied the tables: signed tokens issued before now stay invalid."""
+    if config.SESSION_SIGNING_KEY:
+        set_state("sessions_valid_after", now().timestamp())
 
 
 def _session_cutoff() -> str:
@@ -347,8 +409,12 @@ def session_user(token: str):
     if not token:
         return None
     th = token_hash(token)
-    s = q1("SELECT s.token, s.created_at, u.username, u.role, u.customer_id FROM sessions s "
-           "JOIN users u ON u.username=s.username WHERE s.token=?", (th,))
+    sql = ("SELECT s.token, s.created_at, u.username, u.role, u.customer_id FROM sessions s "
+           "JOIN users u ON u.username=s.username WHERE s.token=?")
+    s = q1(sql, (th,))
+    if not s:
+        _adopt_signed(token)
+        s = q1(sql, (th,))
     if not s:
         return None
     if s["created_at"] < _session_cutoff():

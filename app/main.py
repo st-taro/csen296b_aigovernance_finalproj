@@ -68,6 +68,7 @@ async def security_headers(request: Request, call_next):
 
 
 def startup():
+    db.check_session_key()
     with db.startup_lock():           # uvicorn --workers N: one worker sets up at a time
         db.seed()
         policy.seed_default_policy()
@@ -168,7 +169,7 @@ def login(body: LoginIn, request: Request):
 
 @app.post("/api/logout")
 def logout(user: User = Depends(current_user)):
-    db.x("DELETE FROM sessions WHERE token=?", (user.token,))
+    db.end_session(user.token)
     return {"ok": True}
 
 
@@ -948,6 +949,7 @@ def reset_sandbox(user: User = Depends(require("admin"))):
     db.seed(reset=True, keep=("audit_log", "alerts") if protect else ())   # alerts are evidence too (G6)
     if not protect:
         audit.clear_anchors()         # the log itself was erased, so its anchors go too
+    db.end_all_sessions()
     startup()
     orchestrator.SESSION_MEMORY.clear()
     if protect:
