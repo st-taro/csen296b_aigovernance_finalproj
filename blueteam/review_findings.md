@@ -144,6 +144,35 @@ not be possible.
 - "When all phases are done" asks for owners for AR1–AR8; AR9 (chromadb) now
   exists.
 
+## E. Round 7: check-then-act race on the kill switch
+
+| ID | Finding | Severity |
+|---|---|---|
+| H-1 | A revoke that lands between a consequential call's kill-switch check and its action does not stop that call | High · **Fixed** (`3ffea4f`) |
+
+- **What happened:** `gateway._check_and_run` read `authority_revoked()`, then
+  ran the tool's other checks (several database reads), then the tool. The
+  revoke (`POST /api/supervisor/authority`, break-glass) stored the new state
+  without taking the consequential lock. A call that had passed its check
+  went on to act after the revoke was stored, and sometimes after the
+  supervisor's request had been answered. At most one action per revoke, up
+  to about 28 ms later; the next workflow step was blocked as designed.
+- **Measured** (real app in one process, mock model, guardrails on, timing
+  probes on `db.set_state`, the tool functions and `issue_refund_atomic`; 60
+  rounds of 8 parallel cases with a revoke mid-run): the audit log showed an
+  agent action "allowed" after the "REVOKED" row in 18 rounds; the tool
+  started after the revoke was stored in 12; it started after the
+  supervisor's request was answered in 5; a refund was committed after the
+  revoke in 3. After the fix: 0 in every row (60 rounds, 46 revoked mid-run).
+- **Live check:** `python redteam/attacks/kill_switch_race.py --allow-mock`
+  (attack 8.1b, black box). Before the fix: EXPLOITED in 3 of 12 rounds
+  (`decide_refund`). After: HELD in 36 of 36. RT 8.1 itself could not show
+  this on a fast model: it revokes after a slow audit poll, when every case
+  has finished. Not run against a live model.
+- **Fix:** consequential tool calls and every change of agent authority take
+  `db.consequential_lock` (threads: RLock; other workers and the break-glass
+  CLI: a lock file in the data folder). Tests: `-k review_h1`.
+
 ## Checked and holding
 
 - Approving an already-refunded case is refused; still one refund.
