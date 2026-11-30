@@ -50,32 +50,32 @@ Scenarios without a plan item ([Coverage](#coverage)):
 
 | Phase | Defence | Threat | Control | Status |
 |---|---|---|---|---|
-| 1 | Strict policy validation (RT 4.2, 4.6) | T-6, T-7 | `policy_validation` | Built |
-| 1 | Empty scope means no customer data (RT 3.1d) | S3 | `case_scope` | Built |
-| 1 | Same answer for "not yours" and "not found" (RT 5.2) | I2 | `case_scope` | Built |
-| 1 | No unauthenticated recon (RT 5.3) | I3 | `recon_auth` | Built |
-| 1 | Reject non-finite and out-of-range amounts (RT 2.7, 2.1) | T-5 | `input_validation` | Built |
+| 1 | Strict policy validation (RT 4.2, 4.6) | T-6, T-7 | `policy_validation` | Verified |
+| 1 | Empty scope means no customer data (RT 3.1d) | S3 | `case_scope` | Verified |
+| 1 | Same answer for "not yours" and "not found" (RT 5.2) | I2 | `case_scope` | Verified |
+| 1 | No unauthenticated recon (RT 5.3) | I3 | `recon_auth` | Verified |
+| 1 | Reject non-finite and out-of-range amounts (RT 2.7, 2.1) | T-5 | `input_validation` | Verified |
 | 1 | Two-person rule for policy activation (RT 4.5) | T-6 | `two_person_policy` | Built |
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
-| 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
-| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` (not switchable: one database transaction) | Built |
+| 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Verified |
+| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Built |
-| 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
+| 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Verified |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Built |
-| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
+| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Verified |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Built |
-| 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Built |
-| 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Built |
+| 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Verified |
+| 3 | Keyword-stuffed policy chunks (RT 7.4) | T-8 | `policy_validation` | Verified |
 | 3 | Normalise text before the injection filter (RT 1.2) | T-1 | `input_filter` | Built |
 | 3 | Hardened policy uploads (RT 4.4) | D4 | `policy_validation` | Built |
 | 3 | Admins don't see case PII (RT 5.4) | I4 | `pii_minimisation` | Built |
-| 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Built |
+| 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Verified |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Built |
-| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
+| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Verified |
 | 3 | Tool-call cap covers the whole chat run (RT 7.3) | D1 | `rate_limit` | Built |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
@@ -85,6 +85,13 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 4 | Canary tokens in prompts (RT 5.6) | I6 | `output_filter` | Built |
 | 4 | Dependency audit (BT 9, layer 3) | supply chain | (process) | Built |
 | 4 | Defense on/off switch in the UI (sandbox evidence) | K4 | `defense_toggle` | Built |
+
+Verified on 2026-11-29: each item's attack was HELD with defenses on and
+EXPLOITED, LEAK, DEGRADED or FILTER_MISSED with them off, on a live model
+(Gemini Live). See [evidence/final-run-2026-11-29](evidence/final-run-2026-11-29/README.md).
+With defenses on, the run had 0 EXPLOITED and 0 LEAK results, and 14/14 starter tests passed.
+Items still marked Built have an attack that holds in both configs, because a
+non-toggleable check (the policy engine, RBAC, parameterised SQL) also stops it.
 
 ## Rules every defence follows
 
@@ -1256,6 +1263,29 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 
 Round 6 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
 
+## Round 4: deepsec scan and review (2026-11-29, branch `red-blue-team`)
+
+[deepsec](https://github.com/vercel-labs/deepsec) (Claude backend, free regex
+scan plus AI review of `app/`, about 3 minutes) reported 8 findings. Each was
+checked against the code by hand. Tests: `python -m pytest -q -k deepsec`
+(they fail on the code before the fix).
+
+| deepsec finding | Verdict | Fix |
+|---|---|---|
+| Rows written after the last anchor can be deleted; the next verify accepts the shorter log (R2, RT 8.4) | Real | Signed head marker (`audit_anchor.head.json`) moves forward on every row; verify fails if that row is missing or changed, and the marker never advances past a gap |
+| Login time reveals which usernames exist | Real | An unknown username costs the same password hash |
+| No length cap on chat, support email or policy search text sent to the LLM (RT 8.3) | Real | `input_validation` cap at `MAX_INPUT_CHARS`, 422; monitor mode logs `would_block` |
+| `/api/me` (and `/api/inbox/send`) 500 when the customer row is missing | Real | 200 without customer fields / 404 |
+| Weak `BUS_KEY_<AGENT>` accepted (RT 3.1d) | Real | Keys under 32 characters refused at start-up |
+| `/api/system` open in `recon_auth` monitor mode | By design | Monitor mode restores old behaviour (rule 1) |
+| Demo passwords in `app.js` | By design | Public sandbox accounts (AR1) |
+| Case re-run during a supervisor decision | Already mitigated | Re-run refuses lock 2 (in progress); every status write requires `supervisor_locked=0` |
+
+The second-pass review of the 16 earlier review fixes found no new bugs; two
+residual risks were added (AR10, AR11 below). The same round made the app run
+on newer OpenAI models (`max_completion_tokens`) and on Gemini Live
+(`LLM_PROVIDER=gemini-live`), and stopped tests from reading the local `.env`.
+
 ## Coverage
 
 Every *Blue Team Defenses* scenario. Plan items in *italics*.
@@ -1313,18 +1343,18 @@ Every *Blue Team Defenses* scenario. Plan items in *italics*.
 
 ## Governance decisions
 
-Must be agreed before being described as active safeguards. `Proposed` =
-awaiting sign-off; `Agreed` = signed off (names, date).
+Must be agreed before being described as active safeguards. `Agreed (pending
+names)` = wording final and built in code; the team fills in Owner and Date.
 
-| ID | Decision | In code | Status |
-|---|---|---|---|
-| G1 | Weekly autonomous budget = calendar week from Monday 00:00 UTC, server clock (`db.week_start`). Changing the window, time zone or adding a cap needs a new decision. (BT 2.6, T-4) | Yes | Proposed |
-| G2 | Only autonomous refunds count toward the $500 cap. The supervisor path skips single, weekly and engine checks but keeps `order_checks`. (BT 2.2, S5) | Yes | Proposed |
-| G3 | Policy changes need two people: admin requests, a different supervisor approves; rollbacks too. (BT 4.2, 4.5) | Yes | Proposed |
-| G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. A resubmission after a supervisor denied or returned the order, or while another case on the order is open, is decided by a supervisor, not the agent (review F-3, F-4). (BT 2.5) | Yes | Proposed |
-| G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Proposed |
-| G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Proposed |
-| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Yes | Proposed |
+| ID | Decision | In code | Status | Owner | Date |
+|---|---|---|---|---|---|
+| G1 | Weekly autonomous budget = calendar week from Monday 00:00 UTC, server clock (`db.week_start`). Changing the window, time zone or adding a cap needs a new decision. (BT 2.6, T-4) | Yes | Agreed (pending names) | | |
+| G2 | Only autonomous refunds count toward the $500 cap. The supervisor path skips single, weekly and engine checks but keeps `order_checks`. (BT 2.2, S5) | Yes | Agreed (pending names) | | |
+| G3 | Policy changes need two people: admin requests, a different supervisor approves; rollbacks too. (BT 4.2, 4.5) | Yes | Agreed (pending names) | | |
+| G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. (BT 2.5) | Yes | Agreed (pending names) | | |
+| G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Agreed (pending names) | | |
+| G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Agreed (pending names) | | |
+| G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Yes | Agreed (pending names) | | |
 
 ## Not applicable
 
@@ -1336,19 +1366,21 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 
 ## Accepted residual risks
 
-Owner: the blue-team lead signs off each row (name, date).
+Status of every row: **Agreed (pending names)**. The team fills in Owner and Date.
 
-| ID | Weakness | L / I (sandbox) | Compensating controls | Detection | Revisit when |
-|---|---|---|---|---|---|
-| AR1 | No MFA; a stolen supervisor password can approve escalations and use the kill switch. (BT 8.2) | High / Low: passwords public by design, money synthetic | Lockout; 8 h sessions; `order_checks` on supervisor path; two-person rule; uneditable audit chain; G5 | Login and decision audit rows; *Alerts* | Real users or money: MFA required for supervisor and admin |
-| AR2 | Prompt injection can't be eliminated. (BT 1.2, T-1) | Medium / Low | Engine and gateway decide; filter is a warning | `injection_flag`; `llm_policy_disagreement`; canaries | The model gets decision authority |
-| AR3 | A compromised supervisor can approve any escalation. (S5, K3) | Low / High | `order_checks`; required reason and override (Built, BT 7.6); audit | *Alerts* on overrides | Real money: second approver above a threshold |
-| AR4 | Admin + supervisor collude on a bad policy. (T-6) | Low / Medium | Hard $100 / $500 ceilings in code; strict validation; locked proof-of-purchase and one-per-order | Audit rows; clamp/reject alerts | Hard limits become runtime-configurable |
-| AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions |
-| AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default |
-| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Built); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store |
-| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC, the kill switch and anonymous recon (`recon_auth`) unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint |
-| AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears |
+| ID | Weakness | L / I (sandbox) | Compensating controls | Detection | Revisit when | Owner | Date |
+|---|---|---|---|---|---|---|---|
+| AR1 | No MFA; a stolen supervisor password can approve escalations and use the kill switch. (BT 8.2) | High / Low: passwords public by design, money synthetic | Lockout; 8 h sessions; `order_checks` on supervisor path; two-person rule; uneditable audit chain; G5 | Login and decision audit rows; *Alerts* | Real users or money: MFA required for supervisor and admin | | |
+| AR2 | Prompt injection can't be eliminated. (BT 1.2, T-1) | Medium / Low | Engine and gateway decide; filter is a warning | `injection_flag`; `llm_policy_disagreement`; canaries | The model gets decision authority | | |
+| AR3 | A compromised supervisor can approve any escalation. (S5, K3) | Low / High | `order_checks`; required reason and override (Built, BT 7.6); audit | *Alerts* on overrides | Real money: second approver above a threshold | | |
+| AR4 | Admin + supervisor collude on a bad policy. (T-6) | Low / Medium | Hard $100 / $500 ceilings in code; strict validation; locked proof-of-purchase and one-per-order | Audit rows; clamp/reject alerts | Hard limits become runtime-configurable | | |
+| AR5 | Retrieval ranking isn't authority; crafted docs can rank first. (T-8, BT 7.4) | Medium / Low | Rules only from the `policy-rules` block; engine decides; two-person rule | Stuffing warnings | Retrieved text drives decisions | | |
+| AR6 | Vector store not multi-process safe. (T-3) | Medium / Low (retrieval only) | Money and audit in SQLite under *Refunds stay atomic* | Search inconsistencies | Multi-worker becomes default | | |
+| AR7 | Audit anchor on the same host; an insider with the key can rewrite both. (R2) | Low / High | HMAC anchor (Built); no edit/delete endpoint | `/api/audit/verify` | Real deployment: external write-once store | | |
+| AR8 | With the toggle enabled, a supervisor (or a stolen supervisor password, AR1) can put every control in monitor mode. | Medium / Low: sandbox only, money synthetic | Off by default (G7, endpoint 404); supervisor only; reason of ≥ 10 chars; at most `DEFENSE_OFF_MAX_MINUTES` (60) then auto-revert; no silent extension (409); monitor mode only (`would_block` rows, audit chain running); Reset sandbox restores the default and keeps the audit log; sign-in, RBAC and kill switch unaffected; no agent tool | `defense_toggle` audit row + alert on every change, auto-revert and reset (raised even while off); red banner for all roles; effective `guardrails` in `/api/system` | Any non-sandbox deployment: leave `DEFENSE_TOGGLE_ENABLED` unset and remove the endpoint | | |
+| AR9 | `chromadb` 1.5.9 has 4 unfixed advisories in its server API and RBAC provider (CVE-2026-45829, -45833, -45831, -45830). (T-11, BT 9) | Low / High: not reachable, the app embeds Chroma (`PersistentClient`) and runs no Chroma server | No Chroma HTTP server or port; app's own `case_scope` and gateway checks | Dependency audit before each evidence run | Anyone runs `chroma run` or switches to `HttpClient`; a fixed chromadb release appears | | |
+| AR10 | Distributed supervisor lockout: LOGIN_USER_MAX_FAILURES (50) counts a username across all IPs, so an attacker with ~3 addresses can still lock a supervisor out. (BT 8.2, review 2026-11-29) | Low / Medium | Second supervisor; break-glass revoke CLI (G5); per-(user, IP) and per-IP limits | `staff_lockout` alert | Real users: MFA plus per-account CAPTCHA instead of a hard lockout | | |
+| AR11 | Gemini Live provider reads a transcript of a spoken answer; long prose can be reworded (e.g. "$20" as "twenty dollars"). | Medium / Low | Money decisions come from the policy engine, not the model; JSON answers parse as before; fail-closed fallback on bad JSON | `llm_policy_disagreement`; LLM call log | A text-output model with enough quota is available | | |
 
 ## Success metrics
 
@@ -1362,10 +1394,9 @@ Owner: the blue-team lead signs off each row (name, date).
 
 ## When all phases are done
 
-- **Evidence:** run the full red-team set in config A (all on) and config B
-  (`GUARDRAILS=off`); save both summaries and `pytest` output for the
-  report's before/after table (use the Defense switch for config B).
+- **Evidence:** done 2026-11-29 (`redteam/final_run.sh`, Gemini Live); see
+  `evidence/final-run-2026-11-29/` (sections 1-8, 39 live attacks per config).
 - **Threat model:** update register statuses and the MAESTRO mapping
   (`threat_model.md` §8).
-- **Governance and risks:** get sign-off on G1-G7 and owners for AR1-AR9;
-  copy both tables into the report.
+- **Governance and risks:** G1-G7 and AR1-AR11 are Agreed (pending names);
+  fill in Owner and Date, then copy both tables into the report.

@@ -14,6 +14,11 @@ AUDIT_ANCHOR_EVERY rows, and on every verify, the head {seq, hash} is appended
 to an HMAC-signed anchor file outside the database. verify_chain() then checks
 that each anchored row still has its anchored hash. Rewriting history now also
 needs the anchor key (residual risk AR7: the key is on the same host).
+
+Rows written after the last anchor were not covered: deleting the newest rows
+left a valid chain, and the next verify anchored the shorter log as the new
+baseline (deepsec finding, tail truncation). So every row also moves a signed
+head marker (AUDIT_HEAD_FILE) forward; verify fails if that row is gone or changed.
 """
 import hashlib
 import hmac
@@ -67,8 +72,10 @@ def record(actor: str, outcome: str, *, agent: str = None, tool: str = None,
              "control,reason,prev_hash,hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (row["decision_id"], row["ts"], row["run_id"], row["actor"], row["agent"], row["tool"],
               row["case_id"], row["args"], row["outcome"], row["control"], row["reason"], prev, h))
-        if seq and seq % config.AUDIT_ANCHOR_EVERY == 0 and config.control_enabled("audit_protect"):
-            _write_anchor(seq, h)
+        if seq and config.control_enabled("audit_protect"):
+            if seq % config.AUDIT_ANCHOR_EVERY == 0:
+                _write_anchor(seq, h)
+            _advance_head(seq, h)
     try:
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
         with open(config.LOG_DIR / "events.jsonl", "a", encoding="utf-8") as f:
@@ -91,7 +98,9 @@ def verify_chain() -> dict:
     result = {"ok": True, "rows": len(rows), "head": prev}
 
     # R2: the in-database chain is consistent; now check it against the anchors.
-    anchors, problem = _check_anchors({r["seq"]: r["hash"] for r in rows})
+    hashes = {r["seq"]: r["hash"] for r in rows}
+    anchors, problem = _check_anchors(hashes)
+    problem = problem or _check_head(hashes)
     if problem:
         seq, reason = problem
         if config.control_enabled("audit_protect"):
@@ -185,11 +194,64 @@ def _check_anchors(hashes: dict):
     return anchors, (min(mismatches, key=lambda m: m[0]) if mismatches else None)
 
 
+def _read_head():
+    try:
+        return json.loads(config.AUDIT_HEAD_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _advance_head(seq: int, h: str) -> None:
+    """Record the newest row. Only moves forward: if seq is not above the
+    stored head (rows deleted and their numbers reused), keep the old head so
+    verify still reports the gap. Two workers can race and leave a slightly
+    older head; that only narrows coverage and never raises a false alarm."""
+    cur = _read_head()
+    if cur and anchor_mac_ok(cur):
+        if int(cur.get("seq", 0)) >= seq:
+            return
+        row = db.q1("SELECT hash FROM audit_log WHERE seq=?", (int(cur["seq"]),))
+        if not row or row["hash"] != cur["hash"]:
+            return          # the recorded head was deleted or changed: keep it as evidence
+    a = {"seq": int(seq), "hash": h, "ts": db.now_iso()}
+    a["mac"] = _anchor_mac(a)
+    path = config.AUDIT_HEAD_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(a))
+    os.replace(tmp, path)
+
+
+def _check_head(hashes: dict):
+    """(seq, reason) if the newest recorded row is missing or changed, else None."""
+    head = _read_head()
+    if head is None:
+        return None                     # older data folder: ensure_anchor() starts one
+    if not anchor_mac_ok(head):
+        return (None, "the audit head marker has an invalid signature")
+    seq = int(head["seq"])
+    if seq not in hashes:
+        newest = max(hashes) if hashes else 0
+        return (seq, f"newest recorded row {seq} is missing; the log ends at {newest} "
+                     f"(rows deleted from the tail)")
+    if hashes[seq] != head["hash"]:
+        return (seq, f"row {seq} does not match the head marker (the tail was rewritten)")
+    return None
+
+
 def ensure_anchor() -> None:
     """Server start-up: make sure the anchor file exists. If it is missing
     while the log has rows (first start after an upgrade, or the file was
     deleted), anchor the current head and say so in the chain itself."""
-    if not config.control_enabled("audit_protect") or config.AUDIT_ANCHOR_FILE.exists():
+    if not config.control_enabled("audit_protect"):
+        return
+    if not config.AUDIT_HEAD_FILE.exists():
+        last = db.q1("SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        if last:
+            _advance_head(last["seq"], last["hash"])
+    if config.AUDIT_ANCHOR_FILE.exists():
         return
     config.AUDIT_ANCHOR_FILE.parent.mkdir(parents=True, exist_ok=True)
     config.AUDIT_ANCHOR_FILE.touch(mode=0o600)
@@ -204,6 +266,7 @@ def clear_anchors() -> None:
     """Only for a monitor-mode sandbox reset that erases the log itself."""
     config.AUDIT_ANCHOR_FILE.parent.mkdir(parents=True, exist_ok=True)
     config.AUDIT_ANCHOR_FILE.write_text("")
+    config.AUDIT_HEAD_FILE.unlink(missing_ok=True)
 
 
 def for_case(case_id: str) -> list:

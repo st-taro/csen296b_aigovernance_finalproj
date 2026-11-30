@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 
 from app import config
@@ -165,7 +166,7 @@ def store():
             try:
                 _store = _ChromaStore(config.CHROMA_DIR)
             except Exception as e:  # pragma: no cover - depends on install
-                print(f"[vectorstore] chromadb unavailable ({e}); using JSON fallback store")
+                print(f"[vectorstore] chromadb unavailable ({e}); using JSON fallback store", file=sys.stderr)
                 _store = _JsonStore(config.CHROMA_DIR)
         return _store
 

@@ -96,12 +96,28 @@ def _file_keys() -> dict:
         return _keys_cache
 
 
+MIN_ENV_KEY_CHARS = 32
+
+
+def check_env_keys() -> None:
+    """Start-up: refuse to run with a weak BUS_KEY_<AGENT> (raises ValueError)."""
+    for name in AGENT_NAMES:
+        if os.environ.get(f"BUS_KEY_{name.upper()}", "").strip():
+            sender_key(name)
+
+
 def sender_key(sender: str):
     """The signing key of one agent, or None for an unknown sender."""
     if sender not in AGENT_NAMES:
         return None
     env = os.environ.get(f"BUS_KEY_{sender.upper()}", "").strip()
     if env:
+        if len(env) < MIN_ENV_KEY_CHARS:
+            # deepsec: a short key makes forged signed messages guessable. Fail
+            # closed: this agent cannot sign or verify until the key is fixed.
+            raise ValueError(f"BUS_KEY_{sender.upper()} is {len(env)} characters; "
+                             f"use at least {MIN_ENV_KEY_CHARS} (e.g. python -c 'import secrets; "
+                             f"print(secrets.token_hex(32))')")
         return env.encode()
     return bytes.fromhex(_file_keys()[sender])
 

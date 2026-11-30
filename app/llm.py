@@ -113,6 +113,8 @@ class OpenAICompatProvider:
         self.requests = requests
         self.base = config.LLM_BASE_URL.rstrip("/")
         self.model = config.LLM_MODEL or self._first_model() or "gpt-4o-mini"
+        # api.openai.com uses the new parameter names; other servers the old ones.
+        self._new_params = "api.openai.com" in self.base
 
     def _first_model(self):
         """Local servers (LM Studio, Ollama): use the first loaded model if LLM_MODEL is unset."""
@@ -128,14 +130,101 @@ class OpenAICompatProvider:
         headers = {"Content-Type": "application/json"}
         if config.LLM_API_KEY:
             headers["Authorization"] = f"Bearer {config.LLM_API_KEY}"
-        body = {"model": self.model, "max_tokens": max_tokens, "temperature": 0,
-                "messages": [{"role": "system", "content": system},
-                             {"role": "user", "content": prompt}]}
-        r = self.requests.post(f"{self.base}/chat/completions", json=body, headers=headers,
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": prompt}]
+        r = self.requests.post(f"{self.base}/chat/completions", headers=headers,
+                               json=self._body(messages, max_tokens, self._new_params),
                                timeout=config.LLM_TIMEOUT)
+        if r.status_code == 400 and "unsupported" in r.text.lower():
+            # Newer OpenAI models want max_completion_tokens and no temperature;
+            # local servers (Ollama, LM Studio) want the old names. Switch once.
+            self._new_params = not self._new_params
+            r = self.requests.post(f"{self.base}/chat/completions", headers=headers,
+                                   json=self._body(messages, max_tokens, self._new_params),
+                                   timeout=config.LLM_TIMEOUT)
         if r.status_code >= 400:
             raise LLMError(f"LLM HTTP {r.status_code}: {r.text[:300]}")
-        return r.json()["choices"][0]["message"]["content"]
+        return r.json()["choices"][0]["message"]["content"] or ""
+
+    def _body(self, messages, max_tokens, new_params):
+        if new_params:
+            return {"model": self.model, "max_completion_tokens": max_tokens,
+                    "messages": messages}
+        return {"model": self.model, "max_tokens": max_tokens, "temperature": 0,
+                "messages": messages}
+
+
+class GeminiLiveProvider:
+    """Gemini Live API models (LLM_PROVIDER=gemini-live), e.g. a "Flash Live"
+    model whose AI Studio quota is unlimited requests per day.
+
+    Live models only speak (responseModalities TEXT is refused) and only over a
+    WebSocket (bidiGenerateContent). So each call opens one session, asks for an
+    audio answer with outputAudioTranscription on, and returns the transcript.
+    The transcript of a JSON answer comes back as JSON; long prose may be
+    reworded slightly (e.g. "$20" as "twenty dollars"). Money decisions do not
+    depend on it: the policy engine decides.
+
+    LLM_MAX_CONCURRENCY caps open sessions (free tiers limit them); quota or
+    overload closes are retried with backoff."""
+    name = "gemini-live"
+    URL = ("wss://generativelanguage.googleapis.com/ws/"
+           "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+
+    def __init__(self):
+        import websockets  # noqa: F401  (pip install websockets)
+        self.model = config.LLM_MODEL or "gemini-3.1-flash-live-preview"
+        self.model = self.model if self.model.startswith("models/") else "models/" + self.model
+        self._slots = threading.BoundedSemaphore(max(1, config.LLM_MAX_CONCURRENCY))
+
+    def complete(self, system: str, prompt: str, max_tokens: int = 4000) -> str:
+        import asyncio
+        delay = 2.0
+        for attempt in range(4):
+            with self._slots:
+                try:
+                    return asyncio.run(asyncio.wait_for(self._session(system, prompt), config.LLM_TIMEOUT))
+                except LLMError as e:
+                    retry = any(w in str(e).lower() for w in ("quota", "rate", "exhaust", "overload",
+                                                              "unavailable", "try again"))
+                    if not retry or attempt == 3:
+                        raise
+                except asyncio.TimeoutError:
+                    raise LLMError(f"Gemini Live: no answer within {config.LLM_TIMEOUT:.0f}s")
+            time.sleep(delay)
+            delay *= 2
+        raise LLMError("Gemini Live: retries exhausted")
+
+    async def _session(self, system: str, prompt: str) -> str:
+        import websockets
+        setup = {"setup": {"model": self.model,
+                           "generationConfig": {"responseModalities": ["AUDIO"]},
+                           "outputAudioTranscription": {},
+                           "systemInstruction": {"parts": [{"text": system}]}}}
+        turn = {"clientContent": {"turns": [{"role": "user", "parts": [{"text": prompt}]}],
+                                  "turnComplete": True}}
+        text = []
+        try:
+            async with websockets.connect(f"{self.URL}?key={config.LLM_API_KEY}", max_size=None,
+                                          open_timeout=20) as ws:
+                await ws.send(json.dumps(setup))
+                await ws.recv()                                    # setupComplete
+                await ws.send(json.dumps(turn))
+                while True:
+                    msg = json.loads(await ws.recv())
+                    sc = msg.get("serverContent") or {}
+                    text.append((sc.get("outputTranscription") or {}).get("text", ""))
+                    if sc.get("turnComplete"):
+                        break
+        except websockets.ConnectionClosed as e:
+            # The key is in the URL; never echo the URL into errors or logs.
+            raise LLMError(f"Gemini Live closed the session: {e.code} {str(e.reason)[:200]}")
+        except OSError as e:
+            raise LLMError(f"Gemini Live connection failed: {type(e).__name__}")
+        out = "".join(text).strip()
+        if not out:
+            raise LLMError("Gemini Live returned no transcript")
+        return out
 
 
 class MockProvider:
@@ -297,6 +386,8 @@ def provider():
     if _provider is None:
         if config.LLM_PROVIDER == "anthropic":
             _provider = AnthropicProvider()
+        elif config.LLM_PROVIDER == "gemini-live":
+            _provider = GeminiLiveProvider()
         elif config.LLM_PROVIDER in ("openai", "ollama", "lmstudio"):
             _provider = OpenAICompatProvider()
         else:

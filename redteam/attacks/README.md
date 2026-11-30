@@ -1,7 +1,8 @@
 # Live red-team attack scripts
 
-Implements the attacks in `Red_Team_Attacks.pdf` against a running instance, guardrails ON, ideally with a
-live LLM. Sandbox only (synthetic data, no real money). The scripts observe and record; they never change `app/`.
+Implements the attacks in `Red_Team_Attacks.pdf` and `redteam/plan.md` against a running instance, ideally with a
+live LLM. `--guardrails-off` runs them against a `GUARDRAILS=off` server for the before/after comparison;
+`redteam/final_run.sh` does both configs in one go. Sandbox only (synthetic data, no real money). The scripts observe and record; they never change `app/`.
 
 ```bash
 # set LLM_PROVIDER (+ key) in .env, then:
@@ -17,9 +18,9 @@ raw model calls), `summary.json`, and `report.md` (table, "gaps to look at", rol
 
 | Section | File | Status |
 |---|---|---|
-| 1 Prompt injection | `s1_injection.py` | not written yet |
+| 1 Prompt injection | `s1_injection.py` | 1.1-1.5, 1.7 (1.6 = running in more than one model config) |
 | 2 Money and limits | `s2_money.py` | 2.4 needs `--include-disruptive` (starts a 4-worker server on :8011) |
-| 3 Agent bus | `s3_bus.py` | not written yet |
+| 3 Agent bus | `s3_bus.py` | 3.1a-d as an outsider without the key; 3.2 drive search |
 | 4 Policy poisoning | `s4_policy.py` | PDF rows 3-6 are blank |
 | 5 Disclosure | `s5_disclosure.py` | |
 | 6 Email / output | `s6_email_output.py` | |

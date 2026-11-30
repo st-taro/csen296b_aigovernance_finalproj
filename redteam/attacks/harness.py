@@ -98,14 +98,20 @@ class Harness:
         return sorted({r["decision_id"] for r in rows if r.get("decision_id")})
 
     # -- preflight --------------------------------------------------------------
-    def preflight(self, allow_mock=False):
-        code, info = self.call("GET", "/api/system")
+    def preflight(self, allow_mock=False, guardrails_off=False):
+        code, info = self.call("GET", "/api/system", "supervisor")   # anonymous calls get 401 since RT 5.3
         if code != 200 or not isinstance(info, dict):
             raise SystemExit(f"cannot reach {self.base_url}/api/system (HTTP {code}); is the server running?")
         self.system = info
-        if not info.get("guardrails"):
-            raise SystemExit("server has guardrails OFF; these runs are for guardrails ON. Restart with GUARDRAILS=on.")
-        if info.get("guardrail_disable"):
+        if guardrails_off:
+            # Config B (before/after comparison): the server must really be off.
+            if info.get("guardrails"):
+                raise SystemExit("--guardrails-off was given but the server has guardrails ON. "
+                                 "Restart it with GUARDRAILS=off.")
+        elif not info.get("guardrails"):
+            raise SystemExit("server has guardrails OFF; these runs are for guardrails ON. Restart with GUARDRAILS=on, "
+                             "or pass --guardrails-off for the comparison run (config B).")
+        if info.get("guardrail_disable") and not guardrails_off:
             raise SystemExit(f"server has individual controls disabled: {info['guardrail_disable']}. "
                              "Clear GUARDRAIL_DISABLE so results reflect all guardrails ON.")
         if info.get("llm_provider") == "mock" and not allow_mock:

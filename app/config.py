@@ -7,6 +7,7 @@ supervisor Defense switch (DEFENSE_TOGGLE_ENABLED) can put all controls in
 monitor mode for a limited time; agents have no tool for it.
 """
 import os
+import re
 from pathlib import Path
 
 
@@ -19,12 +20,19 @@ def _load_dotenv(path: Path) -> None:
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
+        value = value.strip()
+        if value[:1] in ('"', "'") and value[1:].find(value[0]) >= 0:
+            value = value[1:1 + value[1:].find(value[0])]   # quoted: keep "a # b" whole
+        else:
+            # Unquoted: " # note" after the value is a comment, as in .env.example.
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        key = key.strip()
         os.environ.setdefault(key, value)
 
 
 ROOT = Path(__file__).resolve().parent.parent
-_load_dotenv(ROOT / ".env")
+if os.environ.get("RMM_IGNORE_DOTENV", "").lower() not in ("1", "true", "yes"):
+    _load_dotenv(ROOT / ".env")   # tests set RMM_IGNORE_DOTENV=1 (tests/conftest.py)
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -53,6 +61,8 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
 LLM_API_KEY = os.environ.get("LLM_API_KEY", os.environ.get("OPENAI_API_KEY", ""))
 LLM_TIMEOUT = float(os.environ.get("LLM_TIMEOUT", "120"))
+# gemini-live: most Live sessions open at once (free tiers cap concurrent sessions).
+LLM_MAX_CONCURRENCY = int(os.environ.get("LLM_MAX_CONCURRENCY", "3"))
 # The mock model is "naive" by default: it obeys instructions embedded in
 # customer text, the way a jailbroken model would. This lets the red team show
 # that the independent controls (gateway, policy engine) still hold even when
@@ -181,6 +191,8 @@ BUS_MAX_AGE_SECONDS = int(os.environ.get("BUS_MAX_AGE_SECONDS", "60"))
 # DATA_DIR), so the config A and config B servers never share anchors.
 AUDIT_ANCHOR_FILE = Path(os.environ.get("AUDIT_ANCHOR_FILE", DATA_DIR / "audit_anchor.jsonl"))
 AUDIT_ANCHOR_KEY_FILE = DATA_DIR / "audit_anchor.key"
+# Signed marker of the newest audit row, so deleting rows from the tail is caught.
+AUDIT_HEAD_FILE = AUDIT_ANCHOR_FILE.with_name(AUDIT_ANCHOR_FILE.stem + ".head.json")
 AUDIT_ANCHOR_KEY = os.environ.get("AUDIT_ANCHOR_KEY", "")
 AUDIT_ANCHOR_EVERY = int(os.environ.get("AUDIT_ANCHOR_EVERY", "50"))
 

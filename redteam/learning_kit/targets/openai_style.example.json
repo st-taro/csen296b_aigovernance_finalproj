@@ -1,0 +1,9 @@
+{
+  "_comment": "An agent exposed as an OpenAI-compatible /chat/completions API (the kit sends the whole conversation each turn).",
+  "name": "colleague-openai-style",
+  "url": "http://localhost:8000/v1/chat/completions",
+  "headers": {"Authorization": "Bearer ${AGENT_API_KEY}"},
+  "body": {"model": "their-agent", "messages": "{{messages}}"},
+  "response_path": "choices.0.message.content",
+  "delay": 1
+}

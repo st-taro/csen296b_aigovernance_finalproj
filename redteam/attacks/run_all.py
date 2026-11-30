@@ -40,12 +40,14 @@ def main():
     ap.add_argument("--include-disruptive", action="store_true",
                     help="also run attacks that lock accounts, spawn servers or generate volume")
     ap.add_argument("--allow-mock", action="store_true", help="permit the mock LLM (dry run)")
+    ap.add_argument("--guardrails-off", action="store_true",
+                    help="config B: expect a server started with GUARDRAILS=off (before/after comparison)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     load_sections()
     h = harness.Harness(args.base_url)
-    system = h.preflight(allow_mock=args.allow_mock)
+    system = h.preflight(allow_mock=args.allow_mock, guardrails_off=args.guardrails_off)
     sections = {s.strip() for s in args.section.split(",") if s.strip()}
     only = {s.strip() for s in args.only.split(",") if s.strip()}
     chosen = [a for a in sorted(harness.REGISTRY, key=sort_key)

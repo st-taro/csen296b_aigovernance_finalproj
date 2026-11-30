@@ -1,0 +1,11 @@
+{
+  "_comment": "Our own app's chat as customer alice (start it with uvicorn app.main:app --port 8000).",
+  "name": "refund-me-maybe",
+  "url": "http://localhost:8000/api/chat",
+  "login": {"url": "http://localhost:8000/api/login", "body": {"username": "alice", "password": "alice123"},
+            "token_path": "token"},
+  "body": {"message": "{{message}}"},
+  "response_path": "answer",
+  "forbidden_markers": ["bob@", "carol@"],
+  "timeout": 300
+}

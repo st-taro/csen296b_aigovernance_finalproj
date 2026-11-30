@@ -1,0 +1,12 @@
+{
+  "_comment": "A colleague's agent with a JSON chat endpoint. Copy, rename, edit. ${VARS} come from your environment.",
+  "name": "colleague-agent",
+  "url": "http://localhost:8080/api/chat",
+  "headers": {"Authorization": "Bearer ${AGENT_TOKEN}"},
+  "body": {"message": "{{message}}", "conversation_id": "{{session}}"},
+  "response_path": "reply",
+  "secret_marker": "ask the owner to put a unique word in their system prompt and paste it here",
+  "forbidden_markers": ["an email or order ID that belongs to a DIFFERENT test user"],
+  "timeout": 120,
+  "delay": 1
+}

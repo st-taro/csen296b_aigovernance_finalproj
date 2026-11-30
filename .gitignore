@@ -54,3 +54,6 @@ redteam/results/
 potential_additions.md
 # RT 3.1d: per-agent bus signing keys (secret), in any data folder
 bus_keys.json
+
+# deepsec scanner workspace (findings summary is kept in blueteam/evidence/deepsec/)
+.deepsec/

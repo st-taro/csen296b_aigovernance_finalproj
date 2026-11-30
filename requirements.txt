@@ -14,6 +14,7 @@ python-docx>=1.1
 # LLM providers (only needed for the provider you use)
 anthropic>=0.40              # LLM_PROVIDER=anthropic
 # LLM_PROVIDER=openai (OpenAI, Ollama, LM Studio) uses `requests`, below
+websockets>=12               # LLM_PROVIDER=gemini-live (Gemini Live API models)
 
 # Demo / red-team client (run_demo.py, redteam/tests/rt_suite.py) and tests
 requests>=2.31

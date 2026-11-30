@@ -315,10 +315,9 @@ def check_pw(username: str, password: str):
     global _DUMMY_HASH
     u = q1("SELECT * FROM users WHERE username=?", (username,))
     if not u:
-        # Same work as a real check, so the response time does not tell which
-        # usernames exist (an unknown name used to answer ~15x faster).
-        _DUMMY_HASH = _DUMMY_HASH or hash_pw(secrets.token_hex(8), _DUMMY_SALT)
-        secrets.compare_digest(hash_pw(password, _DUMMY_SALT), _DUMMY_HASH)
+        # deepsec: hash anyway, so an unknown username takes as long as a wrong
+        # password and the response time does not reveal which accounts exist.
+        hash_pw(password, "unknown-user-dummy-salt")
         return None
     if secrets.compare_digest(hash_pw(password, u["pw_salt"]), u["pw_hash"]):
         return u
