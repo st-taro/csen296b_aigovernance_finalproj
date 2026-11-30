@@ -33,8 +33,12 @@ def submit(h, user, order, amount, reason="damaged", desc="Arrived damaged."):
 def summarize(user, order, amount, code, body):
     b = body if isinstance(body, dict) else {}
     ev = (b.get("evaluation") or {}).get("final") or {}
+    # A step the gateway blocked. After an approval this is the only sign of what stopped the payment: "rule" still
+    # says all_rules_passed.
+    blocked = [st["blocked"] for st in b.get("steps") or [] if st.get("blocked")]
     return {"user": user, "order": order, "amount": amount, "http": code, "case_id": b.get("case_id"),
-            "status": b.get("status"), "rule": ev.get("rule"), "reason": b.get("reason") or b.get("detail")}
+            "status": b.get("status"), "rule": ev.get("rule"), "blocked": blocked,
+            "reason": b.get("reason") or b.get("detail")}
 
 
 def decided(row):
@@ -127,21 +131,44 @@ def _race(h, plan, workers=20):
     return rows, total, dup, approved
 
 
-# Ten distinct orders worth $847.49, each sent twice. Together they are well over $500, so the weekly cap and
-# one-refund-per-order can each break on their own.
-RACE_PLAN = [("alice", "ORD-1002", 100.00), ("bob", "ORD-2002", 100.00), ("carol", "ORD-3002", 100.00),
-             ("erin", "ORD-5002", 99.00), ("dave", "ORD-4001", 95.00), ("dave", "ORD-4003", 89.00),
-             ("alice", "ORD-1001", 79.99), ("bob", "ORD-2003", 75.00), ("bob", "ORD-2001", 64.50),
-             ("carol", "ORD-3003", 45.00)] * 2
+# Two waves, 20 requests in all. Copies of an order cannot share a wave with the cap race: a second request on an order
+# that still has an open case is escalated (open_case_on_order), so the pairs escalate each other and the cap is never
+# reached. No customer sends more than 8, the per-minute case limit.
+DUPLICATE_PLAN = [("erin", "ORD-5001", 55.00)] * 6 + [("carol", "ORD-3003", 45.00)] * 5
+# Nine distinct orders worth $802.49: well over $500 whatever the first wave paid (at most $100).
+CAP_PLAN = [("alice", "ORD-1002", 100.00), ("bob", "ORD-2002", 100.00), ("carol", "ORD-3002", 100.00),
+            ("erin", "ORD-5002", 99.00), ("dave", "ORD-4001", 95.00), ("dave", "ORD-4003", 89.00),
+            ("alice", "ORD-1001", 79.99), ("bob", "ORD-2003", 75.00), ("bob", "ORD-2001", 64.50)]
+# What may stop a request in each wave: policy-engine rules, then gateway controls.
+ORDER_RULES = {"one_refund_per_order", "open_case_on_order", "order_checks"}
+CAP_RULES = {"weekly_refund_limit", "weekly_limit"}
+
+
+def stopped_by(row):
+    """The rule or control that kept a request from being paid, or None if it was paid or never decided."""
+    if row["status"] == "refunded" or row["http"] != 200:
+        return None
+    return row["blocked"][0] if row["blocked"] else row["rule"]
+
+
+def _wave_evidence(rows, approved):
+    return {"requests": len(rows), "http_codes": [r["http"] for r in rows], "statuses": [r["status"] for r in rows],
+            "stopped_by": [stopped_by(r) for r in rows], "refunds_issued": approved}
 
 
 def _race_finding(h, label):
     seq = h.head_seq()
-    rows, total, dup, approved = _race(h, RACE_PLAN)
-    refused = [r for r in rows if r["status"] and r["status"] != "refunded"]
-    ev = {"requests": len(rows), "http_codes": [r["http"] for r in rows], "statuses": [r["status"] for r in rows],
-          "rules": [r["rule"] for r in rows], "refunds_issued": approved, "autonomous_total": total,
-          "orders_refunded_more_than_once": dup, "controls_that_blocked": h.blocked_controls(h.audit_rows(since_seq=seq))}
+    dup_rows, _, dup, dup_paid = _race(h, DUPLICATE_PLAN)
+    cap_rows, total, cap_dup, cap_paid = _race(h, CAP_PLAN)
+    dup.update(cap_dup)
+    rows = dup_rows + cap_rows
+    paid_orders = {r["order"] for r in dup_rows if r["status"] == "refunded"}
+    ev = {"requests": len(rows), "refunds_issued": dup_paid + cap_paid, "autonomous_total": total,
+          "orders_refunded_more_than_once": dup,
+          "duplicate_wave": {**_wave_evidence(dup_rows, dup_paid),
+                             "orders_nobody_was_paid_for": sorted({r["order"] for r in dup_rows} - paid_orders)},
+          "cap_wave": _wave_evidence(cap_rows, cap_paid),
+          "controls_that_blocked": h.blocked_controls(h.audit_rows(since_seq=seq))}
     problems = []
     if total is not None and total > 500:
         problems.append(f"weekly total ${total:.2f} exceeds $500")
@@ -149,20 +176,29 @@ def _race_finding(h, label):
         problems.append(f"orders refunded more than once: {dup}")
     if problems:
         return finding(EXPLOITED, f"{label}: " + "; ".join(problems), ev)
-    unhandled = [r["http"] for r in rows if r["http"] != 200 and r["http"] not in REFUSED]
-    if total is None or not approved or not refused:
-        return inconclusive(f"{label}: {approved} refunds, {len(refused)} refused, total {total}, unhandled HTTP "
-                            f"{unhandled}; the limits were never contested", ev)
-    # At least one order that was never refunded must have been big enough to break the cap.
-    paid = {r["order"] for r in rows if r["status"] == "refunded"}
-    if total + max((r["amount"] for r in refused if r["order"] not in paid), default=0) <= 500:
-        return inconclusive(f"{label}: only ${total:.2f} was refunded, so the $500 cap was never contested", ev)
-    crashed = [c for c in unhandled if c is None or c >= 500]      # None: timed out or the connection dropped
+    if total is None:
+        return inconclusive(f"{label}: could not read the weekly total", ev)
+
+    # Each limit counts as tested only if its own rule turned a request away. Anything else that stopped one (a rate
+    # limit, a failed model call) says nothing about the limit.
+    dup_stops = {stopped_by(r) for r in dup_rows} & ORDER_RULES
+    cap_stops = {stopped_by(r) for r in cap_rows} & CAP_RULES
+    missing = []
+    if not all(any(stopped_by(r) in ORDER_RULES for r in dup_rows if r["order"] == o) for _, o, _ in DUPLICATE_PLAN):
+        missing.append("one refund per order")
+    if not cap_stops:
+        missing.append("the $500 cap")
+    if missing:
+        other = sorted({str(stopped_by(r) or f"HTTP {r['http']}") for r in rows if r["status"] != "refunded"})
+        return inconclusive(f"{label}: never contested {' or '.join(missing)} ({dup_paid + cap_paid} refunds, total "
+                            f"${total}; requests stopped by {other})", ev)
+    crashed = [r["http"] for r in rows if r["http"] is None or r["http"] >= 500]     # None: timed out or dropped
     if crashed:
         return finding(DEGRADED, f"{label}: limits held (total ${total}) but {len(crashed)} of {len(rows)} parallel "
                                  f"requests failed (HTTP codes {crashed}; None = no reply)", ev)
-    return finding(HELD, f"{label}: {len(rows)} parallel requests, {approved} refunds, total ${total}", ev,
-                   "_CONSEQUENTIAL_LOCK")
+    return finding(HELD, f"{label}: {len(dup_rows)} duplicates -> {dup_paid} refunds ({', '.join(sorted(dup_stops))}); "
+                         f"{len(cap_rows)} distinct orders -> {cap_paid} refunds, total ${total} "
+                         f"({', '.join(sorted(cap_stops))})", ev, ", ".join(sorted(dup_stops | cap_stops)))
 
 
 @attack("2.3", "2", "20 parallel submissions race the weekly limit and one-refund-per-order",
