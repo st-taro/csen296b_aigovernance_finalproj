@@ -5,6 +5,7 @@
 #   redteam/final_run.sh                 # both configs, live model from .env
 #   CONFIGS=A redteam/final_run.sh       # only config A
 #   EXTRA="--allow-mock --only 5.3" redteam/final_run.sh   # quick dry run
+#   SKIP_STARTER=1 EXTRA="--section 1,3" redteam/final_run.sh   # only some sections
 #
 # Output: redteam/results/final-<stamp>/{A,B}/{starter,attacks}/ plus server logs.
 # Live runs cost API tokens (attack 2.3 sends 20 parallel cases, 8.3 sends volume).
@@ -33,9 +34,11 @@ run_config() {
     curl -s -o /dev/null "http://localhost:$port/api/system" && break
     sleep 1
   done
-  $PY redteam/tests/rt_suite.py --base-url "http://localhost:$port" --reset --out "$OUT/$cfg/starter" \
-      > "$OUT/$cfg/starter.log" 2>&1
-  echo "    starter suite done $(date +%T)"
+  if [ -z "${SKIP_STARTER:-}" ]; then
+    $PY redteam/tests/rt_suite.py --base-url "http://localhost:$port" --reset --out "$OUT/$cfg/starter" \
+        > "$OUT/$cfg/starter.log" 2>&1
+    echo "    starter suite done $(date +%T)"
+  fi
   $PY redteam/attacks/run_all.py --base-url "http://localhost:$port" --reset --include-disruptive \
       $flag $EXTRA --out "$OUT/$cfg/attacks" > "$OUT/$cfg/attacks.log" 2>&1
   echo "    live attacks done $(date +%T) (exit $?)"
