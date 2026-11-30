@@ -7,7 +7,7 @@ guardrails on) unless marked "by reading". All 288 tests passed on that commit, 
 **Recheck 2026-11-29 at `03c8207`** (multi-worker start-up and kill-switch
 fix): every finding below still reproduces; 294 tests pass.
 
-**Fixed on branch `review-fixes`** (2026-11-29): every finding except F-5 (intended). Each fix has a test in `tests/test_blue_team.py` (`-k 'review_f or review_g'`) that failed before the fix; see the round 4 rows in [blue_team.md](blue_team.md#review-fixes-phase-1-3). The doc mismatches in section D are fixed in the last commit.
+**Fixed on branch `review-fixes`** (2026-11-29, rebased onto `main` at `41d26d0`): every finding except F-5 (intended). `main`'s review round 4 (`41d26d0`) already refused a supervisor deny/return on a refunded case at the API (part of F-1/F-2); this branch adds the gateway check, the repeat-denial and re-run guards, and keeps round 4's rule that a supervisor may approve an agent-denied case. These findings are "round 6" in blue_team.md. Each fix has a test in `tests/test_blue_team.py` (`-k 'review_f or review_g'`) that failed before the fix; see the round 6 rows in [blue_team.md](blue_team.md#review-fixes-phase-1-3). The doc mismatches in section D are fixed in the last commit.
 
 Severity: **High** = money or a supervisor decision ends up wrong; **Medium** =
 a control is weaker than the docs say; **Low** = noise or a missing safeguard.
@@ -19,13 +19,13 @@ not be possible.
 
 | ID | Finding | Severity |
 |---|---|---|
-| F-1 | Supervisor can **deny** a case that was already refunded | High · **Fixed** (`b17b49f`) |
-| F-2 | Supervisor can **return** a case that was already refunded | High · **Fixed** (`b17b49f`) |
-| F-3 | Resubmitting an order after a supervisor's **final denial** gets it paid by the agent | High · **Fixed** (`145a6e0`) |
-| F-4 | Resubmitting an order while a flagged case **waits for review** gets it paid by the agent | High · **Fixed** (`145a6e0`) |
+| F-1 | Supervisor can **deny** a case that was already refunded | High · **Fixed** (`0ac40ac`) |
+| F-2 | Supervisor can **return** a case that was already refunded | High · **Fixed** (`0ac40ac`) |
+| F-3 | Resubmitting an order after a supervisor's **final denial** gets it paid by the agent | High · **Fixed** (`baaa11f`) |
+| F-4 | Resubmitting an order while a flagged case **waits for review** gets it paid by the agent | High · **Fixed** (`baaa11f`) |
 | F-5 | Policy engine ignores the order's status (claim contradicts the record) | Intended (team decision, not a bug) |
-| F-6 | An **older pending policy request** can be approved after a newer policy went live | Medium · **Fixed** (`674c76b`) |
-| F-7 | **Re-run** works on any open case, not only on-hold ones | Low · **Fixed** (`b17b49f`) |
+| F-6 | An **older pending policy request** can be approved after a newer policy went live | Medium · **Fixed** (`11baa03`) |
+| F-7 | **Re-run** works on any open case, not only on-hold ones | Low · **Fixed** (`0ac40ac`) |
 
 ### F-1, F-2: supervisor decision on a refunded case
 
@@ -111,9 +111,9 @@ not be possible.
 
 | ID | Finding | Severity |
 |---|---|---|
-| F-8 | Review-queue alert can be skipped | Medium · **Fixed** (`3fd993d`) |
-| F-9 | Break-glass accepts an empty reason | Low · **Fixed** (`a705e25`) |
-| F-10 | RT 8.2 sign-in protection has no named control | Low–Medium · **Fixed** (`e3ae804`) |
+| F-8 | Review-queue alert can be skipped | Medium · **Fixed** (`ff39caa`) |
+| F-9 | Break-glass accepts an empty reason | Low · **Fixed** (`80b3b2d`) |
+| F-10 | RT 8.2 sign-in protection has no named control | Low–Medium · **Fixed** (`35319db`) |
 
 - **F-8:** `controls.review_queue_check` fires only when the open count is
   exactly `REVIEW_QUEUE_ALERT + 1` at check time. If several cases escalate
@@ -130,9 +130,9 @@ not be possible.
 
 | ID | Finding |
 |---|---|
-| G-1 | A supervisor can acknowledge the alert about their own action (own kill-switch change, own override), although a second supervisor account exists. **Fixed** in `97857f0`. |
-| G-2 | A different supervisor can restore agent authority with no reason; revoking needs none either. **Fixed** in `a705e25`. |
-| G-3 | "Return to customer" asks the customer to reply, but a reply only files an email: the case stays `returned` and locked, so the customer has to resubmit (which leads to F-3). **Fixed** in `d499cfe`. |
+| G-1 | A supervisor can acknowledge the alert about their own action (own kill-switch change, own override), although a second supervisor account exists. **Fixed** in `dcad23d`. |
+| G-2 | A different supervisor can restore agent authority with no reason; revoking needs none either. **Fixed** in `80b3b2d`. |
+| G-3 | "Return to customer" asks the customer to reply, but a reply only files an email: the case stays `returned` and locked, so the customer has to resubmit (which leads to F-3). **Fixed** in `5ec75c6`. |
 
 ## D. Doc mismatches
 
