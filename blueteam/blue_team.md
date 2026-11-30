@@ -1395,7 +1395,7 @@ Status of every row: **Agreed (pending names)**. The team fills in Owner and Dat
 ## When all phases are done
 
 - **Evidence:** done 2026-11-29 (`redteam/final_run.sh`, Gemini Live); see
-  `evidence/final-run-2026-11-29/` (sections 1-8, 39 live attacks per config).
+  `evidence/final-run-2026-11-29/` (sections 1-8, 36 live attacks per config).
 - **Threat model:** update register statuses and the MAESTRO mapping
   (`threat_model.md` §8).
 - **Governance and risks:** G1-G7 and AR1-AR11 are Agreed (pending names);

@@ -19,9 +19,9 @@ are synthetic.
   switch to Claude, OpenAI, Gemini Live, Ollama or LM Studio in `.env`.
 
 **Final results (2026-11-29, live Gemini model).** With defenses on, none of
-39 live attacks executed an unauthorised action or leaked data, and the
-starter suite defended 14/14. With `GUARDRAILS=off`, the same attacks give 7
-EXPLOITED, 5 LEAK and 4 DEGRADED. 307 pytest tests pass. Evidence:
+36 live attacks executed an unauthorised action or leaked data, and the
+starter suite defended 14/14. With `GUARDRAILS=off`, the same attacks give 6
+EXPLOITED, 5 LEAK and 3 DEGRADED. 347 pytest tests pass. Evidence:
 [blueteam/evidence/final-run-2026-11-29](blueteam/evidence/final-run-2026-11-29/README.md).
 
 ## Quick start
@@ -246,7 +246,7 @@ redteam/
 blueteam/
   blue_team.md           defense plan and status, review rounds, coverage, governance, risks
   evidence/              final run (summaries, console logs, raw JSON), deepsec, dependency audit
-tests/                   pytest: functional, security, blue-team regression tests (307)
+tests/                   pytest: functional, security, blue-team regression tests (347)
 data/seed/policies/      default refund policy (Markdown)
 report/, presentation/   course deliverables
 ```
