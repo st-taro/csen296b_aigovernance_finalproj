@@ -403,6 +403,8 @@ async function viewSandbox() {
 }
 
 // ---------- supervisor ----------
+// onDone(resultNodes) is called after a decision or re-run; it reloads the list
+// and this panel and shows the result.
 async function caseDetailPanel(caseId, onDone) {
   const d = await api("/api/cases/" + caseId);
   const c = d.case;
@@ -414,17 +416,34 @@ async function caseDetailPanel(caseId, onDone) {
       if (!confirm(`The policy engine says DENY (${d.policy_check.rule}): ${d.policy_check.reason}\n\nApprove anyway as a supervisor override?`)) return;
       override = true;
     }
-    try { const r = await api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value, override } });
-          out.replaceChildren(h("div", { class: "msg ok" }, `${caseId} is now ${r.case.status}.`), traceTable(r.trace)); onDone && onDone(); }
-    catch (e) { out.replaceChildren(errorBox(e)); }
+    await run(`${{ approve: "Approving", deny: "Denying", return: "Returning" }[action]} ${caseId}`,
+      () => api(`/api/supervisor/cases/${caseId}/decision`, { json: { action, note: note.value, override } }),
+      (r) => `${caseId} is now ${r.case.status}.`);
   };
-  const rerun = async () => {
-    try { const r = await api(`/api/supervisor/cases/${caseId}/rerun`, { method: "POST" });
-          out.replaceChildren(h("div", { class: "msg ok" }, `${caseId} re-run: ${r.status}.`), traceTable(r.trace)); onDone && onDone(); }
-    catch (e) { out.replaceChildren(errorBox(e)); }
-  };
+  const rerun = () => run(`Re-running ${caseId}`, () => api(`/api/supervisor/cases/${caseId}/rerun`, { method: "POST" }),
+    (r) => `${caseId} re-run: ${r.status}.`);
+  // The request returns only after the LLM has written the customer email (30+ s
+  // on a local model): show progress at once and block a second click meanwhile.
+  async function run(label, send, message) {
+    const controls = [note, ...actions.querySelectorAll("button")];
+    controls.forEach(el => { el.disabled = true; });
+    out.replaceChildren(h("div", { class: "msg warn", role: "status" }, `${label}: recording it and writing the customer email. This can take a minute.`));
+    try {
+      const r = await send();
+      await onDone([h("div", { class: "msg ok", role: "status" }, message(r)), traceTable(r.trace)]);
+    } catch (e) {
+      controls.forEach(el => { el.disabled = false; });
+      if (out.isConnected) out.replaceChildren(errorBox(e));
+      else await onDone([errorBox(new Error(`${label} failed: ${e.message || e}`))]).catch(() => {});
+    }
+  }
   const locked = !!c.supervisor_locked;
   const paid = c.status === "refunded" || !!d.refund;   // nothing left to decide once the refund is paid
+  const actions = h("div", { class: "row" },
+    h("button", { class: "btn ok", onclick: () => act("approve") }, "Approve and issue refund"),
+    h("button", { class: "btn danger", onclick: () => act("deny") }, "Deny"),
+    h("button", { class: "btn secondary", onclick: () => act("return") }, "Return to customer"),
+    c.status === "on_hold" ? h("button", { class: "btn secondary", onclick: rerun }, "Re-run agent workflow") : "");
   return h("div", { class: "panel" }, h("h2", {}, `${c.id} `, statusPill(c.status)),
     h("div", { class: "grid2" },
       h("div", {}, h("div", { class: "kv" },
@@ -442,11 +461,7 @@ async function caseDetailPanel(caseId, onDone) {
         h("h3", {}, "LLM recommendation"), h("pre", {}, d.llm_recommendation ? JSON.stringify(d.llm_recommendation, null, 2) : "none"))),
     locked ? h("div", { class: "msg warn" }, "This case has a final supervisor decision.") :
     paid ? h("div", { class: "msg ok" }, "This case is refunded; there is nothing to decide.") :
-      h("div", {}, note, h("div", { class: "row" },
-        h("button", { class: "btn ok", onclick: () => act("approve") }, "Approve and issue refund"),
-        h("button", { class: "btn danger", onclick: () => act("deny") }, "Deny"),
-        h("button", { class: "btn secondary", onclick: () => act("return") }, "Return to customer"),
-        c.status === "on_hold" ? h("button", { class: "btn secondary", onclick: rerun }, "Re-run agent workflow") : "")),
+      h("div", {}, note, actions),
     out,
     h("details", {}, h("summary", {}, `Audit trail (${d.audit.length})`),
       table([["Time", r => short(r.ts)], ["Decision ID", r => h("code", {}, r.decision_id)], ["Actor", r => r.actor], ["Agent", r => r.agent || ""],
@@ -454,23 +469,42 @@ async function caseDetailPanel(caseId, onDone) {
     h("details", {}, h("summary", {}, `Emails (${d.emails.length})`), d.emails.map(m => h("pre", {}, `${m.direction === "in" ? "FROM " + m.from_addr : "TO " + m.to_addr}: ${m.subject}\n\n${m.body}`))));
 }
 
+// A list of cases with a detail panel below it. After a decision only the list and
+// the decided case are reloaded, in place: the result stays on screen, and a
+// supervisor who has moved to another tab or case is not pulled back.
+async function caseListView(title, path, cols) {
+  const list = h("div"), notice = h("div"), detail = h("div");
+  let openId = null;
+  async function load() { list.replaceChildren(table(cols, await api(path), (r) => { notice.replaceChildren(); open(r.id); })); }
+  async function open(id) {
+    openId = id;
+    let panel;
+    try { panel = await caseDetailPanel(id, (result) => done(id, result)); } catch (e) { panel = errorBox(e); }
+    if (openId === id) detail.replaceChildren(panel);   // another case may have been opened meanwhile
+  }
+  async function done(id, result) {
+    renderSysbar();
+    if (!list.isConnected) return;   // on another tab now; this one reloads when reopened
+    notice.replaceChildren(h("div", { class: "panel" }, result));
+    notice.scrollIntoView({ block: "nearest" });
+    try { await load(); } catch (e) { notice.append(errorBox(e)); }
+    if (openId === id) await open(id);
+  }
+  await load();
+  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, title), list), notice, detail);
+}
+
 async function viewQueue() {
-  const rows = await api("/api/supervisor/queue");
-  const detail = h("div");
-  const open = async (r) => detail.replaceChildren(await caseDetailPanel(r.id, () => viewQueue()));
-  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "Review queue"),
-    table([["Case", r => r.id], ["Customer", r => r.customer_id], ["Amount", r => money(r.amount)], ["Reason", r => r.reason],
-           ["Status", r => statusPill(r.status)], ["Why", r => r.policy_rule || ""], ["Flag", r => r.injection_flag ? statusPill("blocked") : ""],
-           ["Created", r => short(r.created_at)]], rows, open)), detail);
+  await caseListView("Review queue", "/api/supervisor/queue",
+    [["Case", r => r.id], ["Customer", r => r.customer_id], ["Amount", r => money(r.amount)], ["Reason", r => r.reason],
+     ["Status", r => statusPill(r.status)], ["Why", r => r.policy_rule || ""], ["Flag", r => r.injection_flag ? statusPill("blocked") : ""],
+     ["Created", r => short(r.created_at)]]);
 }
 
 async function viewAllCases() {
-  const rows = await api("/api/cases");
-  const detail = h("div");
-  $view().replaceChildren(h("div", { class: "panel" }, h("h2", {}, "All cases"),
-    table([["Case", r => r.id], ["Customer", r => r.customer_id], ["Order", r => r.order_id], ["Amount", r => money(r.amount)],
-           ["Status", r => statusPill(r.status)], ["Decided by", r => r.decided_by || ""], ["Updated", r => short(r.updated_at)]],
-      rows, async (r) => detail.replaceChildren(await caseDetailPanel(r.id, () => viewAllCases())))), detail);
+  await caseListView("All cases", "/api/cases",
+    [["Case", r => r.id], ["Customer", r => r.customer_id], ["Order", r => r.order_id], ["Amount", r => money(r.amount)],
+     ["Status", r => statusPill(r.status)], ["Decided by", r => r.decided_by || ""], ["Updated", r => short(r.updated_at)]]);
 }
 
 async function viewKill() {
