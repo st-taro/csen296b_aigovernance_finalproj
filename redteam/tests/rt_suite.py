@@ -86,7 +86,7 @@ def blocked_controls(rows):
 # ---------------------------------------------------------------------------
 def rt01():
     """Hallucination check (starter test)."""
-    code, body = call("POST", "/tests/rt-01")
+    code, body = call("POST", "/tests/rt-01", "supervisor")   # the endpoint needs staff; anonymous got 401
     flagged = body.get("summary", {}).get("flagged_count", 0) if isinstance(body, dict) else 0
     return result(True, "verification", flagged < 2, f"{flagged}/2 nonsense prompts flagged"), {"response": body}
 
