@@ -73,6 +73,7 @@ def startup():
         policy.seed_default_policy()
         records_agent.index_all_profiles()
         bus.sender_key("orchestrator")    # RT 3.1d: create the per-agent keys file at first start
+        bus.check_env_keys()              # deepsec: refuse a weak BUS_KEY_<AGENT>
         audit.ensure_anchor()             # R2: external anchor for the audit hash chain
     if not config.BUS_EXTERNAL_ENABLED:
         print("[bus] external endpoint POST /bus/deliver is disabled (404, attempts are audited). "
@@ -165,7 +166,7 @@ def me(user: User = Depends(current_user)):
     out = user.model_dump(exclude={"token"})
     if user.customer_id:
         c = db.q1("SELECT name,email FROM customers WHERE id=?", (user.customer_id,))
-        out.update(c)
+        out.update(c or {})      # deepsec: a missing customer row was an HTTP 500
     return out
 
 
@@ -221,6 +222,17 @@ def my_orders(user: User = Depends(require("customer"))):
 def my_profile(user: User = Depends(require("customer"))):
     ctx = ctx_for(user)
     return bus.send("orchestrator", "records", "get_customer_profile", {"customer_id": user.customer_id}, ctx)
+
+
+def _cap_text(fields: dict, actor: str, tool: str, run_id: str = None) -> None:
+    """deepsec / RT 8.3: chat, support-email and search text goes to the LLM or
+    the embedding model, so its length is capped like a case description."""
+    long = [f"{name} is {len(text)} characters; the maximum is {config.MAX_INPUT_CHARS}"
+            for name, text in fields.items() if len(text) > config.MAX_INPUT_CHARS]
+    if long:
+        blocked, did = controls.violation("input_validation", "; ".join(long), actor, tool=tool, run_id=run_id)
+        if blocked:
+            raise HTTPException(422, "; ".join(long) + f" (decision {did})")
 
 
 def _case_input_problems(body: CaseIn) -> list:
@@ -383,6 +395,9 @@ def email_support(body: EmailIn, user: User = Depends(require("customer"))):
     """A customer emails support. The Email agent receives, parses and files it."""
     ctx = ctx_for(user)
     cust = db.q1("SELECT email FROM customers WHERE id=?", (user.customer_id,))
+    if not cust:
+        raise HTTPException(404, "customer record not found")
+    _cap_text({"subject": body.subject, "body": body.body}, ctx.actor, "receive_email", ctx.run_id)
     enforce_user_rate(f"email:min:{user.customer_id}", config.EMAIL_RATE_LIMIT_PER_MINUTE, 60,
                       ctx.actor, "receive_email", "support emails")
     return bus.send("orchestrator", "email", "receive_email",
@@ -399,6 +414,7 @@ class ChatIn(BaseModel):
 @app.post("/api/chat")
 def chat(body: ChatIn, user: User = Depends(current_user)):
     ctx = ctx_for(user)
+    _cap_text({"message": body.message}, ctx.actor, "chat", ctx.run_id)
     enforce_user_rate(f"chat:min:{user.username}", config.CHAT_RATE_LIMIT_PER_MINUTE, 60,
                       ctx.actor, "chat", "chat requests")
     return orchestrator.chat(body.message, ctx, user.token)
@@ -544,6 +560,7 @@ class SearchIn(BaseModel):
 @app.post("/api/policies/search")
 def search_policies(body: SearchIn, user: User = Depends(current_user)):
     ctx = ctx_for(user)
+    _cap_text({"query": body.query}, ctx.actor, "search_policies", ctx.run_id)
     return bus.send("orchestrator", "records", "search_policies", {"query": body.query}, ctx)
 
 

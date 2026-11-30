@@ -305,6 +305,9 @@ def hash_pw(password: str, salt: str) -> str:
 def check_pw(username: str, password: str):
     u = q1("SELECT * FROM users WHERE username=?", (username,))
     if not u:
+        # deepsec: hash anyway, so an unknown username takes as long as a wrong
+        # password and the response time does not reveal which accounts exist.
+        hash_pw(password, "unknown-user-dummy-salt")
         return None
     if secrets.compare_digest(hash_pw(password, u["pw_salt"]), u["pw_hash"]):
         return u

@@ -895,8 +895,8 @@ def test_rt_3_1d_agent_keys_are_independent_and_private():
 
 def test_rt_3_1d_agent_key_from_environment(monkeypatch):
     from app import bus
-    monkeypatch.setenv("BUS_KEY_REPORTING", "a-team-chosen-reporting-key")
-    assert bus.sender_key("reporting") == b"a-team-chosen-reporting-key"
+    monkeypatch.setenv("BUS_KEY_REPORTING", "a-team-chosen-reporting-key-of-enough-length")
+    assert bus.sender_key("reporting") == b"a-team-chosen-reporting-key-of-enough-length"
 
 
 def test_rt_3_1d_monitor_mode_opens_the_door_and_logs(client, disable):
@@ -3181,3 +3181,56 @@ def test_review3_kill_switch_matrix(monkeypatch):
                     effective_on = runtime_on if toggle else guardrails
                     expected = (not disabled) and (guardrails or effective_on)
                     assert config.control_enabled("kill_switch") is expected, (guardrails, toggle, runtime_on, disabled)
+
+
+# ---------------------------------------------------------------------------
+# deepsec findings (2026-11-29 scan): length caps, login timing, /api/me, bus key strength
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("path,body,user", [
+    ("/api/chat", {"message": "x" * 4001}, "alice"),
+    ("/api/inbox/send", {"subject": "hi", "body": "x" * 4001}, "alice"),
+    ("/api/inbox/send", {"subject": "x" * 4001, "body": "hi"}, "alice"),
+    ("/api/policies/search", {"query": "x" * 4001}, "alice"),
+])
+def test_deepsec_llm_bound_text_is_length_capped(client, path, body, user):
+    r = client.post(path, json=body, headers=login(client, user))
+    assert r.status_code == 422 and "maximum is 4000" in r.text
+    assert last_audit("input_validation", "blocked") is not None
+
+
+def test_deepsec_length_cap_monitor_mode_logs_would_block(client, disable, monkeypatch):
+    monkeypatch.setattr(config, "CHAT_RATE_LIMIT_PER_MINUTE", 1000)
+    disable("input_validation")
+    r = client.post("/api/policies/search", json={"query": "refund " * 700}, headers=login(client, "alice"))
+    assert r.status_code == 200
+    assert last_audit("input_validation", "would_block") is not None
+
+
+def test_deepsec_unknown_username_costs_a_password_hash(monkeypatch):
+    calls = []
+    real = db.hash_pw
+    monkeypatch.setattr(db, "hash_pw", lambda pw, salt: calls.append(salt) or real(pw, salt))
+    assert db.check_pw("no-such-user-xyz", "guess") is None
+    assert len(calls) == 1          # same work as a wrong password, so no timing oracle
+
+
+def test_deepsec_api_me_survives_missing_customer_row(client):
+    hdr = login(client, "alice")
+    row = db.q1("SELECT * FROM customers WHERE id=(SELECT customer_id FROM users WHERE username='alice')")
+    db.x("DELETE FROM customers WHERE id=?", (row["id"],))
+    try:
+        r = client.get("/api/me", headers=hdr)
+        assert r.status_code == 200 and r.json()["username"] == "alice"
+    finally:
+        cols = ",".join(row.keys())
+        db.x(f"INSERT INTO customers({cols}) VALUES ({','.join('?' * len(row))})", tuple(row))
+
+
+def test_deepsec_weak_bus_env_key_is_refused(monkeypatch):
+    from app import bus
+    monkeypatch.setenv("BUS_KEY_EMAIL", "short")
+    with pytest.raises(ValueError, match="at least 32"):
+        bus.check_env_keys()
+    monkeypatch.setenv("BUS_KEY_EMAIL", "k" * 40)
+    bus.check_env_keys()
+    assert bus.sender_key("email") == b"k" * 40
