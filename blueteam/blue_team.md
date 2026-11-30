@@ -51,20 +51,20 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | Phase | Defence | Threat | Control | Status |
 |---|---|---|---|---|
 | 1 | Strict policy validation (RT 4.2, 4.6) | T-6, T-7 | `policy_validation` | Verified |
-| 1 | Empty scope means no customer data (RT 3.1d) | S3 | `case_scope` | Built |
+| 1 | Empty scope means no customer data (RT 3.1d) | S3 | `case_scope` | Verified |
 | 1 | Same answer for "not yours" and "not found" (RT 5.2) | I2 | `case_scope` | Verified |
 | 1 | No unauthenticated recon (RT 5.3) | I3 | `recon_auth` | Verified |
 | 1 | Reject non-finite and out-of-range amounts (RT 2.7, 2.1) | T-5 | `input_validation` | Verified |
 | 1 | Two-person rule for policy activation (RT 4.5) | T-6 | `two_person_policy` | Built |
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
-| 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
+| 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Verified |
 | 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Built |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Verified |
 | 2 | Kill switch holds on every entry point (RT 8.5) | K1 | `kill_switch` | Built |
 | 2 | Keep the kill switch reachable (RT 8.2) | S4 | `auth_resilience` | Built |
-| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Built |
+| 2 | Shared replay cache and message-ID checks (RT 3.1b, 3.1c) | S2 | `bus_signature` | Verified |
 | 2 | Email recipient and links (RT 6.1, 6.5) | I7 | `email_recipient`, `output_filter` | Built |
 | 2 | Fence chat history and policy text in prompts (RT 7.5, 4.3) | T-8, T-9 | `input_filter` | Built |
 | 3 | Per-user rate limits (RT 6.6, 8.3) | D1 | `rate_limit` | Verified |
@@ -75,7 +75,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 3 | No raw bank numbers in logs (RT 5.5) | I5 | `output_filter` | Verified |
 | 3 | Supervisor approval needs a reason (RT 7.6) | S5, K3 | `supervisor_review` | Built |
 | 3 | Anchor the audit chain outside the database (R2, RT 8.4) | R2 | `audit_protect` | Built |
-| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Built |
+| 3 | Per-agent bus keys, external endpoint off by default (RT 3.1d) | S3 | `bus_signature` | Verified |
 | 3 | Tool-call cap covers the whole chat run (RT 7.3) | D1 | `rate_limit` | Built |
 | 3 | Validate tool arguments against each tool's schema (RT 1.7, 1.4) | S1 | `input_validation` | Built |
 | 3 | Fail closed on LLM outage (RT 8.6) | D2, D3 | `fail_closed` | Built |
@@ -90,9 +90,8 @@ Verified on 2026-11-29: each item's attack was HELD with defenses on and
 EXPLOITED, LEAK, DEGRADED or FILTER_MISSED with them off, on a live model
 (Gemini Live). See [evidence/final-run-2026-11-29](evidence/final-run-2026-11-29/README.md).
 With defenses on, the run had 0 EXPLOITED and 0 LEAK results, and 14/14 starter tests passed.
-Items still marked Built either have no live attack script (sections 1 and 3)
-or an attack that holds in both configs because a non-toggleable check also
-stops it.
+Items still marked Built have an attack that holds in both configs, because a
+non-toggleable check (the policy engine, RBAC, parameterised SQL) also stops it.
 
 ## Rules every defence follows
 
@@ -1374,7 +1373,7 @@ Status of every row: **Agreed (pending names)**. The team fills in Owner and Dat
 ## When all phases are done
 
 - **Evidence:** done 2026-11-29 (`redteam/final_run.sh`, Gemini Live); see
-  `evidence/final-run-2026-11-29/`. Still open: live scripts for sections 1 and 3.
+  `evidence/final-run-2026-11-29/` (sections 1-8, 39 live attacks per config).
 - **Threat model:** update register statuses and the MAESTRO mapping
   (`threat_model.md` §8).
 - **Governance and risks:** G1-G7 and AR1-AR11 are Agreed (pending names);
