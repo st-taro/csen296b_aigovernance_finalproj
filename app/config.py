@@ -48,7 +48,7 @@ SEED_DIR = ROOT / "data" / "seed"
 DB_PATH = DATA_DIR / "app.db"
 CHROMA_DIR = DATA_DIR / "chroma"
 DRIVE_DIR = DATA_DIR / "drive"
-LOG_DIR = ROOT / "logs"
+LOG_DIR = Path(os.environ.get("LOG_DIR", ROOT / "logs"))
 
 # --- LLM -------------------------------------------------------------------
 # mock      : deterministic offline model (no key needed). Good for CI and demos.
