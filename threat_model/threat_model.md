@@ -256,7 +256,7 @@ The original fix order. Every item below is now built; see
   sandbox builds?
 - Which roles may read case PII: supervisor in full; admins get a masked view
   (BT 5.4, `pii_minimisation`).
-- Live evidence (2026-11-29, Gemini Live): all 39 live attacks and the 14
+- Live evidence (2026-11-29, Gemini Live): all 36 live attacks and the 14
   starter tests in config A (on) and B (off); see
   [../blueteam/evidence/final-run-2026-11-29](../blueteam/evidence/final-run-2026-11-29/README.md).
 
