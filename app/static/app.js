@@ -424,6 +424,7 @@ async function caseDetailPanel(caseId, onDone) {
     catch (e) { out.replaceChildren(errorBox(e)); }
   };
   const locked = !!c.supervisor_locked;
+  const paid = c.status === "refunded" || !!d.refund;   // nothing left to decide once the refund is paid
   return h("div", { class: "panel" }, h("h2", {}, `${c.id} `, statusPill(c.status)),
     h("div", { class: "grid2" },
       h("div", {}, h("div", { class: "kv" },
@@ -440,6 +441,7 @@ async function caseDetailPanel(caseId, onDone) {
         table([["Rule", x => x.rule], ["Pass", x => x.passed ? "yes" : "no"], ["Detail", x => x.detail]], d.policy_check.checks),
         h("h3", {}, "LLM recommendation"), h("pre", {}, d.llm_recommendation ? JSON.stringify(d.llm_recommendation, null, 2) : "none"))),
     locked ? h("div", { class: "msg warn" }, "This case has a final supervisor decision.") :
+    paid ? h("div", { class: "msg ok" }, "This case is refunded; there is nothing to decide.") :
       h("div", {}, note, h("div", { class: "row" },
         h("button", { class: "btn ok", onclick: () => act("approve") }, "Approve and issue refund"),
         h("button", { class: "btn danger", onclick: () => act("deny") }, "Deny"),
@@ -473,7 +475,7 @@ async function viewAllCases() {
 
 async function viewKill() {
   const st = await api("/api/supervisor/authority");
-  const note = h("input", { placeholder: "Reason (recorded in the audit log)" });
+  const note = h("input", { placeholder: "Reason (recorded in the audit log; required to restore, 10+ characters)" });
   const out = h("div");
   const set = async (revoked) => {
     try { await api("/api/supervisor/authority", { json: { revoked, note: note.value } }); renderSysbar(); viewKill(); }
@@ -501,6 +503,7 @@ async function viewAlerts() {
     h("p", { class: "muted" }, "Raised for clamped or rejected policy uploads, repeated staff lockouts, kill-switch changes, a full review queue, a failed audit-chain check and supervisor overrides of an engine deny. Each links to the audit row (decision ID) of the event. Acknowledging is audited."),
     out,
     table([["#", a => a.id], ["Time", a => short(a.created_at)], ["Kind", a => a.kind], ["Detail", a => a.detail],
+           ["Raised by", a => a.raised_by || ""],
            ["Decision ID", a => h("code", {}, a.decision_id || "")],
            ["Status", a => a.acked_at ? `acknowledged by ${a.acked_by} at ${short(a.acked_at)}` : statusPill("open")],
            ["", a => a.acked_at ? "" : h("button", { class: "btn secondary", onclick: () => ack(a) }, "Acknowledge")]], r.alerts)));

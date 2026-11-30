@@ -183,7 +183,8 @@ CREATE TABLE IF NOT EXISTS alerts (      -- Phase 4 (alerts): kept across Reset 
     decision_id TEXT,
     created_at TEXT NOT NULL,
     acked_by TEXT,
-    acked_at TEXT
+    acked_at TEXT,
+    raised_by TEXT                         -- review G-1: the actor whose action raised it
 );
 CREATE INDEX IF NOT EXISTS idx_rate_events_key_ts ON rate_events(key, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_refunds_order_id ON refunds(order_id);
@@ -249,6 +250,10 @@ def _migrate(c: sqlite3.Connection) -> None:
     if "ip" not in cols:
         c.execute("ALTER TABLE login_failures ADD COLUMN ip TEXT NOT NULL DEFAULT 'unknown'")
         c.commit()
+    cols = {r[1] for r in c.execute("PRAGMA table_info(alerts)").fetchall()}
+    if cols and "raised_by" not in cols:      # review G-1: who caused the alert
+        c.execute("ALTER TABLE alerts ADD COLUMN raised_by TEXT")
+        c.commit()
 
 
 def close():
@@ -302,7 +307,12 @@ def hash_pw(password: str, salt: str) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 100_000).hex()
 
 
+_DUMMY_SALT = secrets.token_hex(8)
+_DUMMY_HASH = None
+
+
 def check_pw(username: str, password: str):
+    global _DUMMY_HASH
     u = q1("SELECT * FROM users WHERE username=?", (username,))
     if not u:
         # deepsec: hash anyway, so an unknown username takes as long as a wrong
@@ -378,6 +388,16 @@ def login_locked(username: str, ip: str = "unknown") -> bool:
     return False
 
 
+def login_locked_legacy(username: str) -> bool:
+    """The sign-in lockout before RT 8.2: LOGIN_MAX_FAILURES failures for a
+    username from any IP lock it everywhere, and there is no per-IP cap. Used
+    when the auth_resilience control is off (monitor mode, config B)."""
+    if config.LOGIN_MAX_FAILURES <= 0:
+        return False
+    row = q1("SELECT COUNT(*) AS n FROM login_failures WHERE username=? AND ts>=?", (username, _lockout_cutoff()))
+    return row["n"] >= config.LOGIN_MAX_FAILURES
+
+
 def ip_login_limit_reached(ip: str) -> bool:
     if config.LOGIN_IP_MAX_FAILURES <= 0:
         return False
@@ -407,6 +427,29 @@ def next_case_id() -> str:
     """Next free case ID. Call while holding _lock together with the INSERT."""
     row = q1("SELECT MAX(CAST(SUBSTR(id, 6) AS INTEGER)) AS n FROM cases WHERE id LIKE 'CASE-%'")
     return f"CASE-{(row['n'] or 0) + 1:04d}"
+
+
+def insert_case_with_next_id(values: dict) -> str:
+    """Allocate the next CASE-#### and insert the case in ONE transaction.
+    _lock only serialises threads of this process; BEGIN IMMEDIATE takes the
+    database write lock, so worker processes cannot read the same MAX(id) and
+    collide (with --workers N most concurrent submissions used to fail with
+    'UNIQUE constraint failed: cases.id', an HTTP 500)."""
+    cols = list(values)
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            row = c.execute("SELECT MAX(CAST(SUBSTR(id, 6) AS INTEGER)) AS n FROM cases WHERE id LIKE 'CASE-%'"
+                            ).fetchone()
+            case_id = f"CASE-{(row['n'] or 0) + 1:04d}"
+            c.execute(f"INSERT INTO cases(id,{','.join(cols)}) VALUES (?{',?' * len(cols)})",
+                      (case_id, *values.values()))
+            c.commit()
+            return case_id
+        except Exception:
+            c.rollback()
+            raise
 
 
 def week_start(dt: datetime = None) -> datetime:

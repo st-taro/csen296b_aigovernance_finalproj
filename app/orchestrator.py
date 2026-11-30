@@ -227,7 +227,7 @@ def _email(case_id, kind, ctx, steps, label, **extra):
 
 # A case in one of these states is finished: the workflow must not run on it
 # again (a re-run would re-evaluate a paid case and could overwrite its status).
-FINAL_STATUSES = ("refunded", "denied", "returned")
+FINAL_STATUSES = gateway.FINAL_CASE_STATUSES
 
 
 # A blocked decide/issue step that puts the case on hold instead of escalating.

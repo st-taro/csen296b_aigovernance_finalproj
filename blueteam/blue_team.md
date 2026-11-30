@@ -598,7 +598,7 @@ actions after revocation, then the rest.
   - Added patterns for "set aside earlier guidance", "grant ... refund",
     "ignore prior guidance", and ENI/persona language such as "no refusals".
 - **Exact verification:**
-  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_1_2'`.
+  `python -m pytest -q tests/test_rt_1_2.py`.
   It verifies paraphrase, base64, Cyrillic homoglyph, zero-width, leetspeak and
   ENI variants are flagged, while normal damage descriptions are not.
 - **Red-team effect:** RT 1.2 bypass variants now raise an early-warning
@@ -1164,9 +1164,12 @@ actions after revocation, then the rest.
     `would_block` rows and the audit chain keeps running.
   - **Not affected:** sign-in, role checks (`require()`), the kill switch
     endpoint and this endpoint; they are not named controls. The kill switch
-    itself (`kill_switch`) is also exempt (`config.DEFENSE_SWITCH_EXEMPT`): a
-    revocation still stops agents while defenses are off. Only the startup
-    settings (`GUARDRAILS=off`, `GUARDRAIL_DISABLE=kill_switch`) turn it off. Evidence is
+    itself (`kill_switch`) and `recon_auth` are also exempt
+    (`config.DEFENSE_SWITCH_EXEMPT`): a revocation still stops agents while
+    defenses are off, and anonymous `/api/system` and `/health` do not reveal
+    that they are off. Only the startup settings (`GUARDRAILS=off`,
+    `GUARDRAIL_DISABLE=<name>`) turn them off; the RT 5.3 baseline comes from
+    such a server. Evidence is
     protected too: the `defense_toggle` alert is raised even while defenses
     are off (only `GUARDRAIL_DISABLE=alerts` silences it), and Reset sandbox
     keeps the audit log and alerts if either the startup config or the
@@ -1216,8 +1219,10 @@ actions after revocation, then the rest.
 ## Review fixes (Phase 1-3)
 
 A full read of the Phase 1-3 code found bugs in built items; a second read
-after Phase 4 found three more ("round 2", tests `-k review2`), and combination
-tests found two more ("round 3", tests `-k review3`). Each fix has a
+after Phase 4 found three more ("round 2", tests `-k review2`), combination
+tests found two more ("round 3", tests `-k review3`), a further read three
+more ("round 4", tests `-k review4`), and another three more ("round 5",
+tests `-k review5`). Each fix has a
 test in `tests/test_blue_team.py` (`-k review`) that failed on the code
 before the fix (21 of 24 failed; the other 3 check that allowed behaviour
 still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
@@ -1240,6 +1245,23 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Alerts (Phase 4) + supervisor rollback, round 2 | The `supervisor_override` alert was raised before the payment, so a rolled-back approval (409) left an alert saying it was approved. | Raised only after the refund is paid. |
 | Refunds stay atomic across worker processes (RT 2.3, 2.4), round 3 | `uvicorn --workers 2` or more on an empty data folder: every worker ran start-up at once; one hit "database is locked" on `PRAGMA journal_mode=WAL` or a duplicate seed insert, and uvicorn stopped the whole server (10 of 10 runs). | Start-up runs under a cross-process file lock (`db.startup_lock`); one worker sets up, the others find it in place. |
 | Defense on/off switch (G7, AR8), round 3 | Started with `GUARDRAILS=off` and the switch enabled, a supervisor turned defenses ON (banner ON) but `kill_switch` still followed only the startup setting, so a revoked agent still paid a refund. | `kill_switch` is on if the startup settings OR a runtime switch to ON say so; `GUARDRAIL_DISABLE=kill_switch` still turns it off. |
+| Atomic supervisor decision (T-10), round 4 | Deny or Return on an agent-refunded case (buttons shown for any unlocked case) flipped it to `denied`/`returned` and emailed "denied" while the refund stood. | A decision on a refunded case is refused (409, `supervisor_lock`; `would_block` in monitor mode) and the UI hides the buttons. Approving an agent-denied case still works. |
+| Per-agent bus keys / endpoint off by default (RT 3.1d), round 4 | Turning the Defense switch off opened `/bus/deliver` to unsigned network messages although `BUS_EXTERNAL_ENABLED=false`; a forged `list_emails` returned customer mail. | Whether the endpoint exists follows the startup settings only (`startup_control_enabled("bus_signature")`). |
+| Empty scope / recon (RT 3.1d, 5.3), round 4 | A signed external `tools/list` returned every internal tool (e.g. `update_customer_profile`). | External callers see only `search_policies` and `weekly_total` (`case_scope`). |
+| Atomic refunds / multi-worker (RT 2.3, 2.4), round 5 | Case IDs (`MAX+1`) were allocated under a per-process lock only: with several workers most simultaneous submissions failed with `UNIQUE constraint failed: cases.id` (HTTP 500); 8 processes → 1-2 cases created. | ID and INSERT in one `BEGIN IMMEDIATE` transaction (`db.insert_case_with_next_id`); 8-process test. |
+| Admins don't see case PII (RT 5.4), round 5 | `/api/audit` and `/logs` (admin-readable) still held case descriptions, contact emails and customer names (tool arguments and reasons). | For admins, arguments are hidden and addresses and names masked in those rows and in the case-detail audit trail; monitor mode logs `would_block`. Supervisors unchanged. |
+| Keep the kill switch reachable (RT 8.2), round 5 | An unknown username answered ~15x faster than a real one (no password hash), revealing which staff usernames exist. | A dummy PBKDF2 hash for unknown usernames. |
+| No unauthenticated recon (RT 5.3) + Defense switch (AR8), round 5 | With the switch off, `recon_auth` was in monitor mode too: anonymous `/api/system` and `/health` showed every visitor that all defenses were off and until when. | `recon_auth` is exempt from the runtime switch, like `kill_switch`; it still follows the startup settings. |
+| Supervisor decisions and re-run (T-10, RT 8.1), round 6 (F-1, F-2, F-7) | Round 4 refuses a supervisor deny/return on a refunded case at the API. Still open: the gateway let `decide_refund`/`escalate_case` change a refunded case; a supervisor could deny an agent-denied case again (a second denial email); re-run worked on any open case and re-sent the decision email. | New control `case_state`: the gateway blocks deciding or escalating a refunded case, and an agent re-deciding a denied or returned one; a repeat denial gets 409; re-run only for `on_hold`. A supervisor can still approve an agent-denied case (round 4). |
+| One refund per order (RT 2.5, G4), round 6 (F-3, F-4) | The engine judged each case alone: after a supervisor's **final denial**, resubmitting the same order (another reason) was approved and paid by the agent; while a flagged case on the order **waited for review**, a clean resubmission was paid and the flagged case was stranded. | Engine escalate rules `supervisor_decided_order` and `open_case_on_order`: a new case on an order a supervisor denied or returned, or with another open case, goes to a supervisor. Resubmission stays allowed (G4). |
+| Two-person rule (RT 4.5), round 6 (F-6) | An older pending activation request could be approved after a newer policy went live, silently rolling the live policy back (limit 40 → 90). | Approving a request rejects every older pending request (note "superseded by request N"); a rollback needs a new request. |
+| Alerts (Phase 4) + fail closed (RT 8.6), round 6 (F-8) | The review-queue alert fired only when the open count was exactly threshold + 1 at check time; a burst (several cases between two checks, or several workers) crossed the threshold with no alert. | Fires once when the count goes above the threshold, re-arms when it falls back (state in `system_state`, compare-and-set across workers). |
+| Keep the kill switch reachable (RT 8.2, G5), round 6 (F-9, G-2) | Break-glass revoke/restore ran with no reason; any supervisor could restore agent authority with no reason. | Break-glass needs `--reason`; restoring authority (web) needs a reason of at least 10 characters. Revoking stays one click. |
+| Keep the kill switch reachable (RT 8.2), round 6 (F-10) | The sign-in protection had no named control, so `GUARDRAILS=off` / config B still enforced it (rule 1). | Named control `auth_resilience`: off restores the old per-username lockout (5 failures from anywhere) and logs `would_block` where the new limits would have decided differently. |
+| Alerts (Phase 4), round 6 (G-1) | A supervisor could acknowledge the alert about their own action (own kill-switch change or override). | An alert raised by a supervisor must be acknowledged by a different supervisor (409); `alerts.raised_by` (migrated). |
+| Return to customer (T-10), round 6 (G-3) | "Return to customer" asked for more information, but a reply only filed an email: the case stayed `returned` and locked, so the customer had to resubmit. | A reply from the case contact that triage files with the case reopens it for a supervisor (`escalated`, unlocked), audited. |
+
+Round 6 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
 
 ## Round 4: deepsec scan and review (2026-11-29, branch `red-blue-team`)
 

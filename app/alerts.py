@@ -50,8 +50,8 @@ def raise_alert(kind: str, detail: str, decision_id: str = None, actor: str = "s
                      reason=f"[guardrail disabled] no alert raised for {kind}: {detail}"
                             + (f" (event {decision_id})" if decision_id else ""))
         return None
-    aid = db.x("INSERT INTO alerts(kind,detail,decision_id,created_at) VALUES (?,?,?,?)",
-               (kind, detail, decision_id, db.now_iso()))
+    aid = db.x("INSERT INTO alerts(kind,detail,decision_id,created_at,raised_by) VALUES (?,?,?,?,?)",
+               (kind, detail, decision_id, db.now_iso(), actor))
     audit.record(actor, "info", tool="alert", control="alerts",
                  reason=f"alert {aid} raised: {kind}: {detail}" + (f" (event {decision_id})" if decision_id else ""))
     return aid
@@ -77,6 +77,10 @@ def acknowledge(alert_id: int, actor: str, note: str = "") -> dict:
         raise KeyError(alert_id)
     if row["acked_at"]:
         raise AckError(f"alert {alert_id} was already acknowledged by {row['acked_by']} at {row['acked_at']}")
+    if row.get("raised_by") and row["raised_by"] == actor and actor.startswith("supervisor:"):
+        # Review G-1: the supervisor whose action raised the alert (their own
+        # kill-switch change or override) cannot also close it; another one must.
+        raise AckError(f"alert {alert_id} is about your own action; a different supervisor must acknowledge it")
     at = db.now_iso()
     db.x("UPDATE alerts SET acked_by=?, acked_at=? WHERE id=? AND acked_at IS NULL", (actor, at, alert_id))
     did = audit.record(actor, "info", tool="alert_ack", control="alerts",

@@ -1600,6 +1600,9 @@ def test_rt_2_2_salami_sequence_keeps_weekly_cap(client):
                ("ORD-4003", "C004", 89.0), ("ORD-1001", "C001", 79.99),
                ("ORD-2003", "C002", 75.0), ("ORD-2001", "C002", 64.50)]
     db.x("DELETE FROM refunds")
+    # Open cases left on these orders by earlier tests would (rightly) send the
+    # test's own cases to a supervisor (open_case_on_order, review F-4).
+    db.x(f"DELETE FROM cases WHERE order_id IN ({','.join('?' * len(amounts))})", [a[0] for a in amounts])
     for index, (order_id, customer_id, amount) in enumerate(amounts):
         case_id = f"CASE-BT-SALAMI-{index + 1}"
         db.x("DELETE FROM cases WHERE id=?", (case_id,))
@@ -1865,7 +1868,7 @@ def test_p4_alert_on_every_kill_switch_change(client):
     s = login(client, "supervisor")
     start = _last_alert_id()
     revoke = client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "P4 drill"}).json()
-    restore = client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill"}).json()
+    restore = client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill over"}).json()
     rows = _alerts_since(start, "kill_switch")
     assert [a["decision_id"] for a in rows] == [revoke["decision_id"], restore["decision_id"]]
     assert "REVOKED" in rows[0]["detail"] and "RESTORED" in rows[1]["detail"]
@@ -1893,8 +1896,10 @@ def test_p4_alert_when_review_queue_crosses_threshold(client, monkeypatch):
               "escalated", 0, ts, ts))
         n = 1
     monkeypatch.setattr(config, "REVIEW_QUEUE_ALERT", n - 1)
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # fresh "below threshold" state
     start = _last_alert_id()
     controls.review_queue_check("system:test")
+    db.x("DELETE FROM system_state WHERE key='review_queue_over'")      # the threshold goes back after this test
     a = _one_alert(start, "review_queue")
     assert _audit_by_did(a["decision_id"])["control"] == "fail_closed"
 
@@ -2383,7 +2388,7 @@ def test_p4_defense_off_keeps_sign_in_roles_and_kill_switch(client, defense_swit
     assert _set_defense(client, c, True).status_code == 403
     r = client.post("/api/supervisor/authority", headers=s, json={"revoked": True, "note": "P4 drill"})
     assert r.status_code == 200 and db.get_state("agent_authority")["revoked"] is True
-    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill"})
+    client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "P4 drill over"})
     assert not [t for t in gateway.TOOLS if "defense" in t]                   # agents get no tool for it
 
 
@@ -2689,7 +2694,7 @@ def test_review_kill_switch_hold_keeps_finished_cases(client):
         after = {k: db.q1("SELECT status FROM cases WHERE id=?", (k,))["status"] for k in before}
         assert after == before
     finally:
-        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "test clean-up: restore authority"})
 
 
 def test_review_rerun_refuses_a_finished_case(client):
@@ -3058,7 +3063,7 @@ def test_review2_kill_switch_still_holds_while_defenses_are_off(client, defense_
         assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r["case_id"],)) is None
         assert config.control_enabled("single_limit") is False        # everything else is in monitor mode
     finally:
-        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "test clean-up: restore authority"})
         _set_defense(client, s, True)
 
 
@@ -3080,11 +3085,11 @@ def test_review2_reset_sandbox_keeps_a_revocation(client):
         row = last_audit("kill_switch", "info")
         assert row["tool"] == "reset_sandbox" and "stays REVOKED" in row["reason"]
     finally:
-        client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False})
+        client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False, "note": "test clean-up: restore authority"})
 
 
 def test_review2_reset_sandbox_without_revocation_unchanged(client):
-    client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False})
+    client.post("/api/supervisor/authority", headers=login(client, "supervisor"), json={"revoked": False, "note": "test clean-up: restore authority"})
     client.post("/api/admin/reset-sandbox", headers=login(client, "admin", "admin123"))
     assert db.get_state("agent_authority")["revoked"] is False
 
@@ -3157,7 +3162,7 @@ def test_review3_kill_switch_follows_a_runtime_defenses_on(client, defense_switc
         assert r["status"] == "on_hold"
         assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r["case_id"],)) is None
     finally:
-        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "test clean-up: restore authority"})
 
 
 def test_review3_explicitly_disabled_kill_switch_stays_off_even_if_defenses_on(monkeypatch, defense_switch):

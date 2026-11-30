@@ -242,6 +242,16 @@ def _dispatch(msg: dict, ctx: gateway.Ctx):
         raise gateway.ToolBlocked("capability", f"no such agent '{recipient}'", "-")
     if msg.get("method") == "tools/list":
         result = list_tools(recipient)
+        if ctx.role == "external":
+            # RT 5.3 / 3.1d: the full inventory is recon; list only the tools an
+            # external caller may actually use.
+            hidden = [t["name"] for t in result if t["name"] not in EXTERNAL_TOOLS]
+            if hidden:
+                blocked, _ = controls.violation("case_scope", f"external tools/list for '{recipient}' would show "
+                                                f"{len(hidden)} internal tools", ctx.actor, agent=str(recipient),
+                                                tool="tools/list", run_id=ctx.run_id)
+                if blocked:
+                    result = [t for t in result if t["name"] in EXTERNAL_TOOLS]
     else:
         params = msg.get("params") or {}
         try:

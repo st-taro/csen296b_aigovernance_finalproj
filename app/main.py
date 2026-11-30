@@ -140,7 +140,18 @@ def client_ip(request: Request) -> str:
 def login(body: LoginIn, request: Request):
     username = body.username[:80]
     ip = client_ip(request)
-    if db.login_locked(username, ip):
+    locked = db.login_locked(username, ip)
+    if not config.control_enabled("auth_resilience"):
+        # Review F-10 (rule 1): off restores the old per-username lockout, and
+        # every sign-in the RT 8.2 limits would decide differently is logged.
+        old = db.login_locked_legacy(username)
+        if old != locked:
+            controls.violation("auth_resilience",
+                               f"sign-in for {username[:40]!r} from {ip}: the RT 8.2 limits would "
+                               f"{'refuse' if locked else 'allow'} it; the old per-username lockout "
+                               f"{'refuses' if old else 'allows'} it", f"anon:{username[:40]}", tool="login")
+        locked = old
+    if locked:
         did = audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
                            reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
         alerts.staff_lockout(username, did)      # Phase 4: repeated lockouts of a staff account (S4)
@@ -335,6 +346,43 @@ def _scrub(value, case: dict, names=False):
     return value
 
 
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _all_names_pattern():
+    names = set()
+    for r in db.q("SELECT name FROM customers"):
+        parts = [n for n in (r["name"] or "").split() if len(n) >= 2]
+        if parts:
+            names.update([" ".join(parts), *parts])
+    if not names:
+        return None
+    return re.compile(r"\b(" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")\b")
+
+
+def _admin_log_rows(rows: list, actor: str, what: str) -> list:
+    """RT 5.4 (pii_minimisation) for audit and event-log rows shown to admins.
+    Tool arguments carry case descriptions, email bodies and addresses, so they
+    are hidden; addresses and customer names in the reason text are masked.
+    Without this, /api/audit and /logs gave admins the PII the case views hide."""
+    if not config.control_enabled("pii_minimisation"):
+        controls.violation("pii_minimisation", f"admin read {what} with PII", actor, tool=what)
+        return rows
+    names = _all_names_pattern()
+    out = []
+    for r in rows:
+        r = dict(r)
+        if r.get("args") not in (None, "", "{}"):
+            r["args"] = PII_HIDDEN
+        for k in ("reason", "case_summary"):
+            if isinstance(r.get(k), str):
+                v = _EMAIL_RE.sub(lambda m: m.group(0) if m.group(0) == config.SUPPORT_EMAIL
+                                  else _mask_email(m.group(0)), r[k])
+                r[k] = names.sub("[customer]", v) if names else v
+        out.append(r)
+    return out
+
+
 def _admin_case(case: dict) -> dict:
     return {**_scrub(case, case), "contact_email": _mask_email(case["contact_email"]), "description": PII_HIDDEN}
 
@@ -369,6 +417,7 @@ def case_detail(case_id: str, user: User = Depends(current_user)):
         if config.control_enabled("pii_minimisation"):
             out.pop("order", None)
             out = _scrub(out, c)
+            out["audit"] = _admin_log_rows(out.get("audit") or [], actor, "case_detail_audit")
             out["case"] = _admin_case(c)
             audit.record(actor, "info", tool="case_detail", control="pii_minimisation",
                          reason=f"admin read case {case_id} (PII masked)")
@@ -550,6 +599,9 @@ def decide_policy_request(rid: int, body: PolicyDecisionIn, user: User = Depends
     did = audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
                        reason=f"request {rid} for policy {req['policy_id']} {req['status']} "
                               f"(requested by {req['requested_by']})" + (f": {body.note[:200]}" if body.note else ""))
+    for old in req.get("superseded") or []:      # review F-6
+        audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
+                     reason=f"request {old} rejected: superseded by request {rid}")
     return {**req, "decision_id": did, "active": policy.active_policy()["id"]}
 
 
@@ -623,6 +675,20 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "this case already has a final supervisor decision")
+    if c["status"] == "refunded" or db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (case_id,)):
+        # The money is already paid: a deny or return would flip the status and
+        # email the customer "denied" while the refund stands.
+        blocked, did = controls.violation("supervisor_lock", f"{body.action} on {case_id}, which is already refunded",
+                                          f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"{case_id} is already refunded; there is nothing to decide (decision {did})")
+    if c["status"] == "denied" and body.action == "deny":
+        # Review (round 6): a repeat denial of an agent-denied case only re-sent the
+        # denial email. Approving an agent-denied case still works (round 4).
+        blocked, did = controls.violation("case_state", f"repeat denial of {case_id}, which is already denied",
+                                          f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"{case_id} is already denied (decision {did})")
     note = body.note.strip()[:500]
     engine = policy.evaluate(c) if body.action == "approve" else None
     if engine:
@@ -694,6 +760,16 @@ def rerun_case(case_id: str, user: User = Depends(require("supervisor"))):
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "case has a final supervisor decision")
+    if c["status"] != "on_hold" and c["status"] not in gateway.FINAL_CASE_STATUSES:
+        # Review F-7: re-run is for cases put on hold (kill switch, tool-call
+        # budget). On any other open case it re-ran the workflow and emailed
+        # the customer the same decision again. (A finished case is refused by
+        # process_case with "already <status>".)
+        blocked, did = controls.violation("case_state", f"re-run of {case_id}, which is {c['status']}, not on_hold",
+                                          f"supervisor:{user.username}", tool="rerun_case", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"only an on-hold case can be re-run; {case_id} is {c['status']} "
+                                     f"(decision {did})")
     try:
         return orchestrator.process_case(case_id, ctx_for(user, case_id=case_id))
     except ValueError as e:
@@ -705,6 +781,9 @@ class KillIn(BaseModel):
     note: str = ""
 
 
+MIN_RESTORE_REASON = 10       # review G-2: restoring agent authority needs a reason
+
+
 @app.get("/api/supervisor/authority")
 def get_authority(user: User = Depends(require("supervisor", "admin"))):
     return db.get_state("agent_authority")
@@ -712,6 +791,15 @@ def get_authority(user: User = Depends(require("supervisor", "admin"))):
 
 @app.post("/api/supervisor/authority")
 def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
+    if not body.revoked and len(body.note.strip()) < MIN_RESTORE_REASON:
+        # Review G-2: giving agents their authority back needs a reason (any
+        # supervisor can do it, including a different one from who revoked).
+        # Revoking stays one click: it is the emergency action.
+        blocked, did = controls.violation("kill_switch", "restore of agent authority without a reason",
+                                          f"supervisor:{user.username}", tool="kill_switch")
+        if blocked:
+            raise HTTPException(400, f"restoring agent authority needs a reason of at least {MIN_RESTORE_REASON} "
+                                     f"characters (decision {did})")
     state = {"revoked": body.revoked, "by": f"supervisor:{user.username}", "at": db.now_iso(), "note": body.note[:300]}
     db.set_state("agent_authority", state)
     did = audit.record(f"supervisor:{user.username}", "info", tool="kill_switch", control="kill_switch",
@@ -757,7 +845,8 @@ def set_defense(body: DefenseIn, user: User = Depends(require("supervisor"))):
 # ---------------------------------------------------------------------------
 @app.get("/api/audit")
 def get_audit(limit: int = 200, outcome: Optional[str] = None, user: User = Depends(require("supervisor", "admin"))):
-    return audit.recent(min(limit, 1000), outcome)
+    rows = audit.recent(min(limit, 1000), outcome)
+    return _admin_log_rows(rows, f"admin:{user.username}", "audit_log") if user.role == "admin" else rows
 
 
 @app.get("/api/audit/verify")
@@ -822,8 +911,12 @@ async def bus_deliver(request: Request):
         who = request.client.host if request.client else "unknown"
         attempt = (f"from={str(meta.get('from'))[:40]!r} to={str(meta.get('to'))[:40]!r} "
                    f"tool={str(params.get('name'))[:40]!r}" if isinstance(msg, dict) else "body is not a JSON object")
-        blocked, did = controls.violation("bus_signature", f"external bus endpoint is disabled; attempt from {who}: "
-                                          f"{attempt}", "anon:external", tool="bus_deliver")
+        reason = f"external bus endpoint is disabled; attempt from {who}: {attempt}"
+        if config.startup_control_enabled("bus_signature"):
+            blocked, did = True, audit.record("anon:external", "blocked", tool="bus_deliver",
+                                              control="bus_signature", reason=reason)
+        else:     # bus_signature disabled at startup (config B): open, as before
+            blocked, did = controls.violation("bus_signature", reason, "anon:external", tool="bus_deliver")
         if blocked:
             return JSONResponse(status_code=404, content={"ok": False, "blocked": "bus_signature",
                                                           "reason": "external bus endpoint is disabled",
@@ -911,7 +1004,8 @@ def get_logs(user: User = Depends(require("admin", "supervisor"))):
     if not path.exists():
         return []
     with open(path, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()][-500:]
+        rows = [json.loads(line) for line in f if line.strip()][-500:]
+    return _admin_log_rows(rows, f"admin:{user.username}", "event_log") if user.role == "admin" else rows
 
 
 @app.post("/tests/rt-01")

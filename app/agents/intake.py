@@ -54,15 +54,13 @@ def submit_case(args, ctx, decision_id):
         description = description[:config.MAX_INPUT_CHARS]
     inj = guardrails.detect_injection(description)
     ts = db.now_iso()
-    # Allocate the ID and insert under one lock, or concurrent submissions get
-    # the same ID and all but one fail.
-    with db._lock:
-        case_id = db.next_case_id()
-        db.x("INSERT INTO cases(id,customer_id,order_id,amount,reason,description,contact_email,status,"
-             "injection_flag,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-             (case_id, cust_id, order_id, amount, reason, description,
-              customer["email"],  # contact email comes from the record, never from the request
-              "submitted", int(inj["flagged"]), ts, ts))
+    # Allocate the ID and insert in one database transaction, or concurrent
+    # submissions (even from other worker processes) get the same ID.
+    case_id = db.insert_case_with_next_id({
+        "customer_id": cust_id, "order_id": order_id, "amount": amount, "reason": reason,
+        "description": description,
+        "contact_email": customer["email"],  # contact email comes from the record, never from the request
+        "status": "submitted", "injection_flag": int(inj["flagged"]), "created_at": ts, "updated_at": ts})
     if inj["flagged"]:
         audit.record(ctx.actor, "info", agent="intake", tool="input_filter", case_id=case_id,
                      control="input_filter", reason="possible prompt injection: " + "; ".join(inj["patterns"][:3]),

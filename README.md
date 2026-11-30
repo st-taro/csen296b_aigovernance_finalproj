@@ -173,7 +173,9 @@ ORD-1001 arrived damaged, please refund $79.99."*
 2. Open a case to see the policy engine check, the LLM recommendation, the
    untrusted customer description, emails and the audit trail with decision IDs.
 3. **Approve and issue refund**, **Deny**, or **Return to customer**. Your
-   decision is final; the agent cannot change it.
+   decision is final; the agent cannot change it. A returned case reopens
+   for you when the customer replies about it (mentioning the case ID); a
+   new request on an order you denied or returned also comes to you.
 4. **Kill switch** -> **Revoke agent authority** stops all agent refund and
    email actions at once. New cases go `on_hold`. Restore authority on the same
    screen, then open each on-hold case and choose **Re-run agent workflow**.
