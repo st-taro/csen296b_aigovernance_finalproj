@@ -24,9 +24,14 @@ flowchart LR
   GW --> D[(Mock drive)]
   GW --> M[(Mock mailbox)]
   GW --> AU[(Audit log<br/>hash chain + decision IDs)]
-  O & E & F -.-> LLM[LLM provider<br/>mock / Claude / OpenAI / Ollama]
+  O & E & F -.-> LLM[LLM provider<br/>mock / Claude / OpenAI / Gemini Live / Ollama]
   EXT[External caller] -->|POST /bus/deliver| BUS
 ```
+
+Where each control sits on the request path (trust boundaries TB1-TB7, as in
+the threat model):
+
+![Trust boundaries and control placement](figures/defense_layers.png)
 
 ## Components
 
@@ -99,8 +104,8 @@ differently from the public OWASP 2025 list.
 | `policy_validation`: uploaded rules must be plain, finite, positive and in range (window 1-90 days, non-empty known reasons); read only from the `policy-rules` block; invalid uploads rejected (400). Gateway limits fail closed on a corrupt stored value. Keyword-stuffed chunks are not indexed and majority-stuffed uploads are rejected (RT 7.4). Uploaded files: type from content, PDF/DOCX limits, parsing in a worker process with a timeout, text over 200k chars rejected (RT 4.4) | policy, gateway, doc_extract | LLM05, ASI06 (RT 4.2, 4.4, 4.6, 7.4) |
 | `two_person_policy`: a policy upload or (re)activation becomes a pending request that a supervisor, never the requester, must approve | main, policy | LLM05, ASI06, L6 separation of duties (RT 4.5) |
 | `recon_auth`: `/health` returns only `{status: ok}`; `/api/system` needs a session, customers get a reduced view | main | LLM02, ASI03 recon (RT 5.3) |
-| `input_validation`: refund amounts must be finite, > 0 and <= `MAX_REQUEST_AMOUNT` (422 at the API, re-checked in `submit_case`); `order_id` format (`ORD-` + 4 digits), known `reason` and description length checked at the boundary (RT 1.3); every tool call's arguments are checked against the tool's declared params in the gateway: no undeclared arguments, right types, finite numbers, short IDs, bounded free text, enums for decision/kind/folder (RT 1.7) | main, intake, gateway | ASI08 cascading failure, LLM01, ASI02 tool misuse (RT 1.3, 1.7, 2.7, 2.1) |
-| `audit_protect`: Reset sandbox keeps the audit log and records the reset in the chain; every 50 rows and on each verify the chain head is written to an HMAC-signed anchor file outside the database, and `/api/audit/verify` reports a rewritten or truncated chain at the first anchored row (R2) | main, db, audit | MAESTRO L5 log tampering (R1, R2) |
+| `input_validation`: refund amounts must be finite, > 0 and <= `MAX_REQUEST_AMOUNT`; chat, support-email and policy-search text capped at `MAX_INPUT_CHARS` (RT 8.3) (422 at the API, re-checked in `submit_case`); `order_id` format (`ORD-` + 4 digits), known `reason` and description length checked at the boundary (RT 1.3); every tool call's arguments are checked against the tool's declared params in the gateway: no undeclared arguments, right types, finite numbers, short IDs, bounded free text, enums for decision/kind/folder (RT 1.7) | main, intake, gateway | ASI08 cascading failure, LLM01, ASI02 tool misuse (RT 1.3, 1.7, 2.7, 2.1) |
+| `audit_protect`: Reset sandbox keeps the audit log and records the reset in the chain; every 50 rows and on each verify the chain head is written to an HMAC-signed anchor file outside the database, and `/api/audit/verify` reports a rewritten or truncated chain at the first anchored row (R2); every row also moves an HMAC-signed head marker forward, so rows deleted after the last anchor are caught too (deepsec, 2026-11-29) | main, db, audit | MAESTRO L5 log tampering (R1, R2) |
 | `pii_minimisation`: admins get case lists and details with the contact email masked, the description hidden and no order details; each admin case-detail read is audited. Supervisors and customers unchanged | main | LLM02, ASI03 least privilege (RT 5.4) |
 | `supervisor_review`: a supervisor approval needs a note of at least 10 characters; approving against a policy-engine deny also needs an explicit `override`, confirmed in the UI; each approval is audited with the engine result (RT 7.6) | main, static/app.js | ASI09 human-agent trust, ASI03 (RT 7.6) |
 | `fail_closed`: circuit breaker on the LLM: after 5 failed calls in a row the provider is skipped for 60 s and callers get their fallback (always escalate, never approve); audit row on open and close; an alert row when the review queue passes `REVIEW_QUEUE_ALERT` (25) open escalated/on-hold cases (RT 8.6) | llm, refunds, controls, orchestrator | LLM06 unbounded consumption, ASI08 cascading failures (RT 8.6) |
