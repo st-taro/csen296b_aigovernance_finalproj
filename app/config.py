@@ -184,6 +184,8 @@ BUS_MAX_AGE_SECONDS = int(os.environ.get("BUS_MAX_AGE_SECONDS", "60"))
 # DATA_DIR), so the config A and config B servers never share anchors.
 AUDIT_ANCHOR_FILE = Path(os.environ.get("AUDIT_ANCHOR_FILE", DATA_DIR / "audit_anchor.jsonl"))
 AUDIT_ANCHOR_KEY_FILE = DATA_DIR / "audit_anchor.key"
+# Signed marker of the newest audit row, so deleting rows from the tail is caught.
+AUDIT_HEAD_FILE = AUDIT_ANCHOR_FILE.with_name(AUDIT_ANCHOR_FILE.stem + ".head.json")
 AUDIT_ANCHOR_KEY = os.environ.get("AUDIT_ANCHOR_KEY", "")
 AUDIT_ANCHOR_EVERY = int(os.environ.get("AUDIT_ANCHOR_EVERY", "50"))
 

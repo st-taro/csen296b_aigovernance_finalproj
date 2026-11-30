@@ -2414,6 +2414,8 @@ def audit_snapshot():
     rows = db.q("SELECT * FROM audit_log ORDER BY seq")
     path = config.AUDIT_ANCHOR_FILE
     saved = path.read_bytes() if path.exists() else None
+    head = config.AUDIT_HEAD_FILE
+    saved_head = head.read_bytes() if head.exists() else None
     yield
     with db._lock:
         c = db.conn()
@@ -2425,6 +2427,10 @@ def audit_snapshot():
         path.unlink(missing_ok=True)
     else:
         path.write_bytes(saved)
+    if saved_head is None:
+        head.unlink(missing_ok=True)
+    else:
+        head.write_bytes(saved_head)
 
 
 def _fill_to_anchor():
@@ -2481,6 +2487,30 @@ def test_r2_truncated_tail_is_caught(client, audit_snapshot):
     db.x("DELETE FROM audit_log WHERE seq>?", (anchored - 5,))      # in-DB chain is still a valid prefix
     v = client.get("/api/audit/verify", headers=login(client, "supervisor")).json()
     assert v["ok"] is False and v["broken_at_seq"] == anchored and "missing" in v["reason"]
+
+
+def test_deepsec_audit_tail_deleted_after_last_anchor_is_caught(client, audit_snapshot):
+    """deepsec: rows written after the last anchor could be deleted unnoticed,
+    and the next verify then anchored the shorter log as the new baseline."""
+    anchored = _fill_to_anchor()
+    for _ in range(3):
+        audit_rec = __import__("app.audit", fromlist=["record"]).record
+        audit_rec("test:evidence", "info", tool="filler", reason="row the attacker wants gone")
+    db.x("DELETE FROM audit_log WHERE seq>?", (anchored,))     # chain and anchors still valid
+    hdr = login(client, "supervisor")
+    v = client.get("/api/audit/verify", headers=hdr).json()
+    assert v["ok"] is False and "missing" in v["reason"] and v["broken_at_seq"] == anchored + 3
+    v2 = client.get("/api/audit/verify", headers=hdr).json()   # not accepted as the new baseline
+    assert v2["ok"] is False
+
+
+def test_deepsec_audit_head_marker_moves_forward_on_every_row(client, audit_snapshot):
+    from app import audit
+    audit.record("test:head", "info", tool="filler")
+    seq = db.q1("SELECT MAX(seq) AS s FROM audit_log")["s"]
+    head = json.loads(config.AUDIT_HEAD_FILE.read_text())
+    assert head["seq"] == seq and audit.anchor_mac_ok(head)
+    assert client.get("/api/audit/verify", headers=login(client, "supervisor")).json()["ok"] is True
 
 
 def test_r2_forged_anchor_line_is_rejected(client, audit_snapshot):
