@@ -199,6 +199,12 @@ AUDIT_ANCHOR_EVERY = int(os.environ.get("AUDIT_ANCHOR_EVERY", "50"))
 # --- Sessions and login (ASI03) ---------------------------------------------
 # Sessions expire this long after sign-in.
 SESSION_TTL_MINUTES = int(os.environ.get("SESSION_TTL_MINUTES", "480"))
+# Hosts that run several instances without a shared database (Vercel): with this
+# key set, sign-in tokens are HMAC-signed so every instance accepts them. Unset
+# (the default), a token is valid only in the database that issued it. Trade-off
+# when set: sign-out and Reset sandbox end sessions only on the instance that
+# handled them, until the token expires.
+SESSION_SIGNING_KEY = os.environ.get("SESSION_SIGNING_KEY", "").strip()
 # After this many failed logins for one username within LOGIN_LOCKOUT_MINUTES,
 # further attempts are refused until the window passes. 0 disables lockout.
 LOGIN_MAX_FAILURES = int(os.environ.get("LOGIN_MAX_FAILURES", "5"))
