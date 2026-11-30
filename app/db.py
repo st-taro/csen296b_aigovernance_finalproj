@@ -7,6 +7,7 @@ import os
 import secrets
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 from app import config
@@ -281,6 +282,60 @@ def x(sql: str, params=()) -> int:
         return cur.lastrowid
 
 
+# --- consequential lock --------------------------------------------------------
+_conseq_lock = threading.RLock()
+_conseq_depth = 0          # only touched while _conseq_lock is held
+
+
+@contextlib.contextmanager
+def consequential_lock():
+    """One consequential action at a time: a refund, decision, email or profile
+    change by an agent, or a change of agent authority (the kill switch).
+
+    The gateway holds it from the kill-switch check until the tool has run and
+    its audit row is written; a revoke holds it while it stores the new state.
+    So a revoke waits for the one call that is already running, and every call
+    after it sees the revoke (review H-1: a revoke that arrived between a
+    call's check and its action was answered while the call went on to act).
+
+    Threads of this process queue on an RLock (re-entrant, so a tool may call
+    another tool). Processes queue on a lock file in the data folder: other
+    uvicorn workers and the break-glass CLI are different processes."""
+    global _conseq_depth
+    with _conseq_lock:
+        if _conseq_depth:               # already held by this thread
+            _conseq_depth += 1
+            try:
+                yield
+            finally:
+                _conseq_depth -= 1
+            return
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(config.DATA_DIR / ".consequential.lock", "a+b") as f:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                while True:             # LK_LOCK would retry only once a second
+                    try:
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.002)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            _conseq_depth = 1
+            try:
+                yield
+            finally:
+                _conseq_depth = 0
+                if os.name == "nt":
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
 # --- system state ------------------------------------------------------------
 def get_state(key: str, default=None):
     row = q1("SELECT value FROM system_state WHERE key=?", (key,))
@@ -290,6 +345,14 @@ def get_state(key: str, default=None):
 def set_state(key: str, value) -> None:
     x("INSERT INTO system_state(key,value) VALUES(?,?) "
       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
+
+
+def set_agent_authority(state: dict) -> None:
+    """Store the kill-switch state. Waits for a consequential tool call that is
+    already running, so when this returns no agent action is still on its way
+    (see consequential_lock)."""
+    with consequential_lock():
+        set_state("agent_authority", state)
 
 
 def replace_state_if(key: str, expected_raw: str, value) -> bool:

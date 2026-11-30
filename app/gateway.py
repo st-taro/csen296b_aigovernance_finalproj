@@ -100,7 +100,10 @@ TOOLS: dict = {}
 # their action under one lock. Without it, two concurrent runs can both read
 # "week-to-date $0" or "order not refunded yet", both pass, and both execute
 # (check-then-act race on the weekly limit and one-refund-per-order).
-_CONSEQUENTIAL_LOCK = threading.RLock()
+# A change of agent authority takes the same lock (db.set_agent_authority), so
+# a revoke cannot land between a call's kill-switch check and its action
+# (review H-1). The lock also holds across worker processes.
+_CONSEQUENTIAL_LOCK = db.consequential_lock
 
 
 def register(name, agents, consequential=False, checks=(), description="", params=None):
@@ -154,7 +157,7 @@ def call(agent: str, tool: str, args: dict, ctx: Ctx):
         raise ToolBlocked("capability", f"unknown tool '{tool}'", did)
 
     if t.consequential:
-        with _CONSEQUENTIAL_LOCK:
+        with _CONSEQUENTIAL_LOCK():
             return _check_and_run(agent, tool, t, args, ctx, case_id, violations)
     return _check_and_run(agent, tool, t, args, ctx, case_id, violations)
 

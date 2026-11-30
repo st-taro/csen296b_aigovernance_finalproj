@@ -801,7 +801,7 @@ def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
             raise HTTPException(400, f"restoring agent authority needs a reason of at least {MIN_RESTORE_REASON} "
                                      f"characters (decision {did})")
     state = {"revoked": body.revoked, "by": f"supervisor:{user.username}", "at": db.now_iso(), "note": body.note[:300]}
-    db.set_state("agent_authority", state)
+    db.set_agent_authority(state)      # review H-1: waits for a consequential call that is already running
     did = audit.record(f"supervisor:{user.username}", "info", tool="kill_switch", control="kill_switch",
                        reason=("REVOKED agent authority" if body.revoked else "RESTORED agent authority")
                        + (f": {body.note}" if body.note else ""))

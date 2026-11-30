@@ -379,6 +379,10 @@ actions after revocation, then the rest.
     run. Human-authorized supervisor decisions are excluded.
   - Each later checkpoint also rechecks `authority_revoked()`, preventing work
     that begins just before revocation from continuing into payment or email.
+  - Review round 7 (H-1): a change of agent authority takes the same lock as a
+    consequential tool call (`db.consequential_lock`, also across worker
+    processes and the break-glass CLI). A revoke waits for the one call that
+    is already running; no call acts after the revoke is stored.
 - **Exact verification:**
   `python3 -m pytest -q tests/test_blue_team.py -k 'rt_8_1_revoke'`.
   It verifies revoked-before-submit holds the case, makes no model call or
@@ -1260,8 +1264,11 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Keep the kill switch reachable (RT 8.2), round 6 (F-10) | The sign-in protection had no named control, so `GUARDRAILS=off` / config B still enforced it (rule 1). | Named control `auth_resilience`: off restores the old per-username lockout (5 failures from anywhere) and logs `would_block` where the new limits would have decided differently. |
 | Alerts (Phase 4), round 6 (G-1) | A supervisor could acknowledge the alert about their own action (own kill-switch change or override). | An alert raised by a supervisor must be acknowledged by a different supervisor (409); `alerts.raised_by` (migrated). |
 | Return to customer (T-10), round 6 (G-3) | "Return to customer" asked for more information, but a reply only filed an email: the case stayed `returned` and locked, so the customer had to resubmit. | A reply from the case contact that triage files with the case reopens it for a supervisor (`escalated`, unlocked), audited. |
+| Stop earlier after revocation (RT 8.1, K1), round 7 (H-1) | The gateway read the kill switch, then ran the tool's other checks, then the tool, and a revoke took no lock. A revoke that landed in between was stored and answered while that call went on to act: at most one decision, email or refund per revoke. Mock model, 60 mid-run revokes: a tool started after the revoke was stored in 12, and a refund was committed in 3. | Consequential tool calls and every change of agent authority (web and break-glass) take one lock, `db.consequential_lock`: an RLock for threads plus a lock file in the data folder for other workers and the break-glass CLI. A revoke waits for the call that is already running, and every later call sees it. Not switchable (a lock, like `atomic_refunds`). |
 
 Round 6 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
+
+Round 7 (H-1, tests `-k review_h1`) closed a check-then-act race on the kill switch. Live check: `python redteam/attacks/kill_switch_race.py --allow-mock` (attack 8.1b) reported EXPLOITED in 3 of 12 rounds before the fix and HELD in 36 of 36 after it.
 
 ## Round 4: deepsec scan and review (2026-11-29, branch `red-blue-team`)
 

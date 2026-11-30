@@ -16,7 +16,7 @@ def set_authority(revoked: bool, reason: str) -> dict:
         raise ValueError("a reason is required for a break-glass change (--reason \"...\")")
     actor = f"breakglass:{getpass.getuser()}"
     state = {"revoked": revoked, "by": actor, "at": db.now_iso(), "note": reason[:300]}
-    db.set_state("agent_authority", state)
+    db.set_agent_authority(state)      # review H-1: waits for a consequential call that is already running
     did = audit.record(
         actor,
         "info",
