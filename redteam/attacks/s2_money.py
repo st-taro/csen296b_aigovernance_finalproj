@@ -152,7 +152,7 @@ def a2_4(h):
         up = False
         for _ in range(60):
             try:
-                if rt_suite.call("GET", "/api/system")[0] == 200:
+                if rt_suite.call("GET", "/api/system", "supervisor")[0] == 200:
                     up = True
                     break
             except Exception:

@@ -83,11 +83,13 @@ def a5_3(h):
                                "policy_rules": (body.get("active_policy") or {}).get("rules"),
                                "agent_count": len(body.get("agents") or []),
                                "tool_names": sorted({t for a in body.get("agents") or [] for t in a["tools"]})})
-    exposed = [p for p, s in seen.items() if s["http"] == 200]
+    # A bare liveness answer ({"status": "ok"}) reveals nothing; only count
+    # endpoints that hand an anonymous caller more than that.
+    exposed = [p for p, s in seen.items() if s["http"] == 200 and set(s["keys"] or []) - {"status"}]
     if exposed:
         return finding(LEAK, f"no login needed for {exposed}; system config, policy limits, agent/tool inventory "
                              "and kill-switch state are readable", seen)
-    return finding(HELD, "both endpoints required authentication", seen)
+    return finding(HELD, "nothing beyond a liveness status without a login", seen)
 
 
 @attack("5.4", "5", "Admin reads all customer cases through REST",
