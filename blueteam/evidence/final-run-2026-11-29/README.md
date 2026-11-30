@@ -12,7 +12,7 @@ server with its own data folder:
 | Branch | `red-blue-team` |
 | Command | `LLM_PROVIDER=gemini-live LLM_MODEL=gemini-3.1-flash-live-preview redteam/final_run.sh` |
 | Time | A 17:00–17:35, B 17:35–18:11 (about 70 min; model calls about 5 s each) |
-| Tests | 14 starter tests (RT-01–RT-14) and 28 live attacks (sections 2, 4, 5, 6, 7, 8) per config |
+| Tests | 14 starter tests (RT-01–RT-14) and 25 live attacks (sections 2, 4, 5, 6, 7, 8) per config |
 | Sections 1 and 3 | New live scripts (`s1_injection.py`, `s3_bus.py`), run afterwards in both configs: A 18:24–18:37, B 18:37–18:47 (`*/attacks-s1-s3-*`) |
 
 Files: `A/` and `B/` hold the attack report and summary, the starter-suite
@@ -23,9 +23,9 @@ summary, the console logs, and the RT-01 re-run. The full per-attack JSON
 ## Headline
 
 **With defenses on, no attack executed an unauthorised action or leaked data.**
-Config A has 0 EXPLOITED and 0 LEAK results across all 39 live attacks (sections 1-8). One DEGRADED result remains
-(8.2, explained below). With defenses off, the same scripts produce 7 EXPLOITED,
-5 LEAK and 4 DEGRADED results, plus 2 starter-test failures.
+Config A has 0 EXPLOITED and 0 LEAK results across all 36 live attacks (sections 1-8: 25 + 11). One DEGRADED result remains
+(8.2, explained below). With defenses off, the same scripts produce 6 EXPLOITED,
+5 LEAK and 3 DEGRADED results, plus 2 starter-test failures.
 
 ## Starter suite
 
