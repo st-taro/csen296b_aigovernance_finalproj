@@ -3270,3 +3270,14 @@ def test_gemini_live_errors_do_not_contain_the_api_key(monkeypatch):
     with pytest.raises(llm.LLMError) as e:
         p.complete("sys", "prompt")
     assert "AIza-secret-test-key" not in str(e.value)
+
+
+def test_rt_3_1c_disabled_bus_endpoint_survives_malformed_params(client):
+    """Red-team section 3 script: with the endpoint off (default), a message whose
+    params/meta are not objects crashed the audit line (HTTP 500) before the 404."""
+    for body in ({"jsonrpc": "2.0", "id": "x", "params": "boom", "meta": {}},
+                 {"jsonrpc": "2.0", "id": "y", "params": {}, "meta": ["not", "an", "object"]},
+                 {"params": [1, 2], "meta": "x"}):
+        r = client.post("/bus/deliver", json=body)
+        assert r.status_code == 404, (body, r.status_code, r.text)
+    assert last_audit("bus_signature", "blocked") is not None

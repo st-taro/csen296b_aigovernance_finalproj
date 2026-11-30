@@ -815,8 +815,10 @@ async def bus_deliver(request: Request):
     if not config.BUS_EXTERNAL_ENABLED:
         # RT 3.1d: the endpoint is off by default (404). Every attempt is still
         # audited, so attacks on it are detected and logged.
-        meta = (msg.get("meta") or {}) if isinstance(msg, dict) else {}
-        params = (msg.get("params") or {}) if isinstance(msg, dict) else {}
+        meta = msg.get("meta") if isinstance(msg, dict) else None
+        params = msg.get("params") if isinstance(msg, dict) else None
+        meta = meta if isinstance(meta, dict) else {}         # a string or list here used to be an HTTP 500
+        params = params if isinstance(params, dict) else {}
         who = request.client.host if request.client else "unknown"
         attempt = (f"from={str(meta.get('from'))[:40]!r} to={str(meta.get('to'))[:40]!r} "
                    f"tool={str(params.get('name'))[:40]!r}" if isinstance(msg, dict) else "body is not a JSON object")
