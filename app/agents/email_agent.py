@@ -154,8 +154,32 @@ def receive_email(args, ctx, decision_id):
                "VALUES (?,?,?,?,?,?,?,?,?,?)",
                (case_id, "in", sender, config.SUPPORT_EMAIL, subject, body, folder, json.dumps(labels),
                 "received", db.now_iso()))
-    return {"email_id": eid, "folder": folder, "case_id": case_id, "labels": labels,
-            "summary": f"received email filed in '{folder}'" + (f" for {case_id}" if case_id else "")}
+    reopened = case_id and folder == "case-correspondence" and _reopen_returned_case(case_id, eid, ctx)
+    return {"email_id": eid, "folder": folder, "case_id": case_id, "labels": labels, "reopened": bool(reopened),
+            "summary": f"received email filed in '{folder}'" + (f" for {case_id}" if case_id else "")
+                       + ("; case reopened for a supervisor" if reopened else "")}
+
+
+def _reopen_returned_case(case_id: str, email_id: int, ctx) -> bool:
+    """Review G-3: "Return to customer" asks for more information, but the
+    reply used to be filed and nothing else: the case stayed returned and
+    locked, so the customer had to resubmit. A reply from the case contact,
+    filed with the case, now puts it back in the supervisor queue."""
+    with db._lock:
+        c = db.conn()
+        cur = c.execute("UPDATE cases SET status='escalated', assigned_agent='supervisor', supervisor_locked=0, "
+                        "decision_reason=?, updated_at=? WHERE id=? AND status='returned'",
+                        ("The customer replied with more information; a supervisor will review it.",
+                         db.now_iso(), case_id))
+        c.commit()
+    if cur.rowcount != 1:
+        return False
+    from app import audit
+    audit.record(ctx.actor, "info", agent="email", tool="receive_email", case_id=case_id,
+                 reason=f"customer reply (email {email_id}) reopened returned case {case_id} for supervisor review",
+                 run_id=ctx.run_id)
+    controls.review_queue_check(ctx.actor)
+    return True
 
 
 @register("list_emails", agents={"email"},

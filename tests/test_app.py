@@ -98,7 +98,7 @@ def test_kill_switch(client):
         assert r["status"] == "on_hold"
         assert db.q1("SELECT 1 AS one FROM refunds WHERE case_id=?", (r["case_id"],)) is None
     finally:
-        client.post("/api/supervisor/authority", headers=s, json={"revoked": False})
+        client.post("/api/supervisor/authority", headers=s, json={"revoked": False, "note": "test clean-up: restore authority"})
     rr = client.post(f"/api/supervisor/cases/{r['case_id']}/rerun", headers=s).json()
     assert rr["status"] == "refunded"
 

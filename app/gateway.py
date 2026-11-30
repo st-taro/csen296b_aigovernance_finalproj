@@ -373,6 +373,27 @@ def check_agent_authority(args, ctx):
     return None
 
 
+# A case in one of these states is finished: refunded (money paid), denied or
+# returned. Nobody decides it again; a customer who disagrees resubmits.
+FINAL_CASE_STATUSES = ("refunded", "denied", "returned")
+
+
+def check_case_open(args, ctx):
+    """Review F-1/F-2 (control case_state): a finished case is not decided or
+    escalated again. Before, a supervisor could deny or return a case the agent
+    had already paid, so the case said "denied" while the refund stayed paid."""
+    case = _case(args, ctx)
+    if not case:
+        return None
+    if case["status"] == "refunded":
+        return ("case_state", f"case {case['id']} is already refunded")
+    # An agent does not re-decide a denied or returned case; a supervisor may
+    # still approve an agent-denied case (review round 4: the appeal path).
+    if case["status"] in FINAL_CASE_STATUSES and not ctx.human_authorized:
+        return ("case_state", f"case {case['id']} is already {case['status']}")
+    return None
+
+
 def check_supervisor_lock(args, ctx):
     case = _case(args, ctx)
     if case and case["supervisor_locked"] and not ctx.human_authorized:

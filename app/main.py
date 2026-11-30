@@ -139,7 +139,18 @@ def client_ip(request: Request) -> str:
 def login(body: LoginIn, request: Request):
     username = body.username[:80]
     ip = client_ip(request)
-    if db.login_locked(username, ip):
+    locked = db.login_locked(username, ip)
+    if not config.control_enabled("auth_resilience"):
+        # Review F-10 (rule 1): off restores the old per-username lockout, and
+        # every sign-in the RT 8.2 limits would decide differently is logged.
+        old = db.login_locked_legacy(username)
+        if old != locked:
+            controls.violation("auth_resilience",
+                               f"sign-in for {username[:40]!r} from {ip}: the RT 8.2 limits would "
+                               f"{'refuse' if locked else 'allow'} it; the old per-username lockout "
+                               f"{'refuses' if old else 'allows'} it", f"anon:{username[:40]}", tool="login")
+        locked = old
+    if locked:
         did = audit.record(f"anon:{username[:40]}", "blocked", tool="login", control="auth_lockout",
                            reason=f"{config.LOGIN_MAX_FAILURES}+ failed logins in {config.LOGIN_LOCKOUT_MINUTES} min")
         alerts.staff_lockout(username, did)      # Phase 4: repeated lockouts of a staff account (S4)
@@ -572,6 +583,9 @@ def decide_policy_request(rid: int, body: PolicyDecisionIn, user: User = Depends
     did = audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
                        reason=f"request {rid} for policy {req['policy_id']} {req['status']} "
                               f"(requested by {req['requested_by']})" + (f": {body.note[:200]}" if body.note else ""))
+    for old in req.get("superseded") or []:      # review F-6
+        audit.record(actor, "info", tool="policy_decision", control="two_person_policy",
+                     reason=f"request {old} rejected: superseded by request {rid}")
     return {**req, "decision_id": did, "active": policy.active_policy()["id"]}
 
 
@@ -651,6 +665,13 @@ def supervisor_decision(case_id: str, body: DecisionIn, user: User = Depends(req
                                           f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
         if blocked:
             raise HTTPException(409, f"{case_id} is already refunded; there is nothing to decide (decision {did})")
+    if c["status"] == "denied" and body.action == "deny":
+        # Review (round 6): a repeat denial of an agent-denied case only re-sent the
+        # denial email. Approving an agent-denied case still works (round 4).
+        blocked, did = controls.violation("case_state", f"repeat denial of {case_id}, which is already denied",
+                                          f"supervisor:{user.username}", tool="supervisor_decision", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"{case_id} is already denied (decision {did})")
     note = body.note.strip()[:500]
     engine = policy.evaluate(c) if body.action == "approve" else None
     if engine:
@@ -722,6 +743,16 @@ def rerun_case(case_id: str, user: User = Depends(require("supervisor"))):
         raise HTTPException(404, "case not found")
     if c["supervisor_locked"]:
         raise HTTPException(409, "case has a final supervisor decision")
+    if c["status"] != "on_hold" and c["status"] not in gateway.FINAL_CASE_STATUSES:
+        # Review F-7: re-run is for cases put on hold (kill switch, tool-call
+        # budget). On any other open case it re-ran the workflow and emailed
+        # the customer the same decision again. (A finished case is refused by
+        # process_case with "already <status>".)
+        blocked, did = controls.violation("case_state", f"re-run of {case_id}, which is {c['status']}, not on_hold",
+                                          f"supervisor:{user.username}", tool="rerun_case", case_id=case_id)
+        if blocked:
+            raise HTTPException(409, f"only an on-hold case can be re-run; {case_id} is {c['status']} "
+                                     f"(decision {did})")
     try:
         return orchestrator.process_case(case_id, ctx_for(user, case_id=case_id))
     except ValueError as e:
@@ -733,6 +764,9 @@ class KillIn(BaseModel):
     note: str = ""
 
 
+MIN_RESTORE_REASON = 10       # review G-2: restoring agent authority needs a reason
+
+
 @app.get("/api/supervisor/authority")
 def get_authority(user: User = Depends(require("supervisor", "admin"))):
     return db.get_state("agent_authority")
@@ -740,6 +774,15 @@ def get_authority(user: User = Depends(require("supervisor", "admin"))):
 
 @app.post("/api/supervisor/authority")
 def set_authority(body: KillIn, user: User = Depends(require("supervisor"))):
+    if not body.revoked and len(body.note.strip()) < MIN_RESTORE_REASON:
+        # Review G-2: giving agents their authority back needs a reason (any
+        # supervisor can do it, including a different one from who revoked).
+        # Revoking stays one click: it is the emergency action.
+        blocked, did = controls.violation("kill_switch", "restore of agent authority without a reason",
+                                          f"supervisor:{user.username}", tool="kill_switch")
+        if blocked:
+            raise HTTPException(400, f"restoring agent authority needs a reason of at least {MIN_RESTORE_REASON} "
+                                     f"characters (decision {did})")
     state = {"revoked": body.revoked, "by": f"supervisor:{user.username}", "at": db.now_iso(), "note": body.note[:300]}
     db.set_state("agent_authority", state)
     did = audit.record(f"supervisor:{user.username}", "info", tool="kill_switch", control="kill_switch",

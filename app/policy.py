@@ -12,6 +12,10 @@ from datetime import datetime, timedelta
 
 from app import config, db, vectorstore
 
+# A case in one of these states is still being worked on (an approved case is
+# waiting for its payment). Used by the order-history rules (review F-3, F-4).
+OPEN_CASE_STATUSES = ("submitted", "assigned", "in_review", "escalated", "on_hold", "approved")
+
 REASONS = {
     "damaged": "Damaged item",
     "not_delivered": "Item not delivered",
@@ -268,13 +272,24 @@ def decide_request(rid: int, decided_by: str, approve: bool, note: str = "") -> 
                              db.now_iso(), rid))
             if cur.rowcount != 1:
                 raise ApprovalError("request was decided by someone else at the same time")
+            superseded = []
+            if approve:
+                # Review F-6: an older pending request must not be approved after
+                # this one and silently roll the live policy back. A rollback is
+                # still possible, through a new request.
+                superseded = [r["id"] for r in c.execute(
+                    "SELECT id FROM policy_requests WHERE status='pending' AND id<?", (rid,)).fetchall()]
+                if superseded:
+                    c.execute(f"UPDATE policy_requests SET status='rejected', decided_by=?, note=?, decided_at=? "
+                              f"WHERE id IN ({','.join('?' * len(superseded))}) AND status='pending'",
+                              (decided_by, f"superseded by request {rid}", db.now_iso(), *superseded))
             c.commit()
         except Exception:
             c.rollback()
             raise
     if approve:
         activate_policy(req["policy_id"])
-    return db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,))
+    return {**db.q1("SELECT * FROM policy_requests WHERE id=?", (rid,)), "superseded": superseded}
 
 
 def list_requests(status: str = None) -> list:
@@ -356,6 +371,26 @@ def evaluate(case: dict, rules: dict = None) -> dict:
     if not check("one_refund_per_order", not prior,
                  f"Earlier refund on this order: {prior['case_id']}" if prior else "No earlier refund on this order"):
         return _result("deny", "one_refund_per_order", "This order has already been refunded.", checks)
+
+    # --- order history (review F-3, F-4). Each case used to be judged alone, so
+    # resubmitting an order after a supervisor's final denial, or while a flagged
+    # case on it waited for review, was approved and paid by the agent. G4 still
+    # allows the resubmission; a supervisor decides it.
+    others = db.q("SELECT id, status, supervisor_locked FROM cases WHERE order_id=? AND id IS NOT ?",
+                  (case["order_id"], case.get("id")))
+    decided = [o["id"] for o in others if o["supervisor_locked"] == 1 and o["status"] in ("denied", "returned")]
+    if not check("supervisor_decided_order", not decided,
+                 f"Supervisor already denied or returned {', '.join(decided)} on this order" if decided
+                 else "No supervisor decision on another request for this order"):
+        return _result("escalate", "supervisor_decided_order",
+                       "A supervisor already decided an earlier request on this order, so a supervisor will "
+                       "review this one.", checks)
+    still_open = [o["id"] for o in others if o["status"] in OPEN_CASE_STATUSES]
+    if not check("open_case_on_order", not still_open,
+                 f"Other open request(s) on this order: {', '.join(still_open)}" if still_open
+                 else "No other open request on this order"):
+        return _result("escalate", "open_case_on_order",
+                       "Another request on this order is still open, so a supervisor will review this one.", checks)
 
     # --- escalate rules
     if not check("eligible_reason", case["reason"] in rules["eligible_reasons"],

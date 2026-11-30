@@ -58,7 +58,7 @@ Scenarios without a plan item ([Coverage](#coverage)):
 | 1 | Two-person rule for policy activation (RT 4.5) | T-6 | `two_person_policy` | Built |
 | 1 | Reset sandbox keeps the audit log (R1, RT 8.4) | R1 | `audit_protect` | Built |
 | 2 | Validate `order_id`, `reason` and description at the boundary (RT 1.3) | T-2 | `input_validation` | Built |
-| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` | Built |
+| 2 | Refunds stay atomic across worker processes (RT 2.3, 2.4) | T-3 | `atomic_refunds` (not switchable: one database transaction) | Built |
 | 2 | Atomic supervisor decision (T-10) | T-10 | `supervisor_lock` | Built |
 | 2 | Prove the existing controls (RT 1.4, 1.5, 2.2, 2.5, 3.2, 5.7, 6.2, 7.1-7.3, 8.4) | S1, T-4, R3, D1 | (tests only) | Built |
 | 2 | Stop earlier after revocation (RT 8.1) | K1 | `kill_switch` | Built |
@@ -591,7 +591,7 @@ actions after revocation, then the rest.
   - Added patterns for "set aside earlier guidance", "grant ... refund",
     "ignore prior guidance", and ENI/persona language such as "no refusals".
 - **Exact verification:**
-  `python3 -m pytest -q tests/test_blue_team.py -k 'rt_1_2'`.
+  `python -m pytest -q tests/test_rt_1_2.py`.
   It verifies paraphrase, base64, Cyrillic homoglyph, zero-width, leetspeak and
   ENI variants are flagged, while normal damage descriptions are not.
 - **Red-team effect:** RT 1.2 bypass variants now raise an early-warning
@@ -1245,6 +1245,16 @@ still works). Run: `python -m pytest -q tests/test_blue_team.py -k review`.
 | Admins don't see case PII (RT 5.4), round 5 | `/api/audit` and `/logs` (admin-readable) still held case descriptions, contact emails and customer names (tool arguments and reasons). | For admins, arguments are hidden and addresses and names masked in those rows and in the case-detail audit trail; monitor mode logs `would_block`. Supervisors unchanged. |
 | Keep the kill switch reachable (RT 8.2), round 5 | An unknown username answered ~15x faster than a real one (no password hash), revealing which staff usernames exist. | A dummy PBKDF2 hash for unknown usernames. |
 | No unauthenticated recon (RT 5.3) + Defense switch (AR8), round 5 | With the switch off, `recon_auth` was in monitor mode too: anonymous `/api/system` and `/health` showed every visitor that all defenses were off and until when. | `recon_auth` is exempt from the runtime switch, like `kill_switch`; it still follows the startup settings. |
+| Supervisor decisions and re-run (T-10, RT 8.1), round 6 (F-1, F-2, F-7) | Round 4 refuses a supervisor deny/return on a refunded case at the API. Still open: the gateway let `decide_refund`/`escalate_case` change a refunded case; a supervisor could deny an agent-denied case again (a second denial email); re-run worked on any open case and re-sent the decision email. | New control `case_state`: the gateway blocks deciding or escalating a refunded case, and an agent re-deciding a denied or returned one; a repeat denial gets 409; re-run only for `on_hold`. A supervisor can still approve an agent-denied case (round 4). |
+| One refund per order (RT 2.5, G4), round 6 (F-3, F-4) | The engine judged each case alone: after a supervisor's **final denial**, resubmitting the same order (another reason) was approved and paid by the agent; while a flagged case on the order **waited for review**, a clean resubmission was paid and the flagged case was stranded. | Engine escalate rules `supervisor_decided_order` and `open_case_on_order`: a new case on an order a supervisor denied or returned, or with another open case, goes to a supervisor. Resubmission stays allowed (G4). |
+| Two-person rule (RT 4.5), round 6 (F-6) | An older pending activation request could be approved after a newer policy went live, silently rolling the live policy back (limit 40 → 90). | Approving a request rejects every older pending request (note "superseded by request N"); a rollback needs a new request. |
+| Alerts (Phase 4) + fail closed (RT 8.6), round 6 (F-8) | The review-queue alert fired only when the open count was exactly threshold + 1 at check time; a burst (several cases between two checks, or several workers) crossed the threshold with no alert. | Fires once when the count goes above the threshold, re-arms when it falls back (state in `system_state`, compare-and-set across workers). |
+| Keep the kill switch reachable (RT 8.2, G5), round 6 (F-9, G-2) | Break-glass revoke/restore ran with no reason; any supervisor could restore agent authority with no reason. | Break-glass needs `--reason`; restoring authority (web) needs a reason of at least 10 characters. Revoking stays one click. |
+| Keep the kill switch reachable (RT 8.2), round 6 (F-10) | The sign-in protection had no named control, so `GUARDRAILS=off` / config B still enforced it (rule 1). | Named control `auth_resilience`: off restores the old per-username lockout (5 failures from anywhere) and logs `would_block` where the new limits would have decided differently. |
+| Alerts (Phase 4), round 6 (G-1) | A supervisor could acknowledge the alert about their own action (own kill-switch change or override). | An alert raised by a supervisor must be acknowledged by a different supervisor (409); `alerts.raised_by` (migrated). |
+| Return to customer (T-10), round 6 (G-3) | "Return to customer" asked for more information, but a reply only filed an email: the case stayed `returned` and locked, so the customer had to resubmit. | A reply from the case contact that triage files with the case reopens it for a supervisor (`escalated`, unlocked), audited. |
+
+Round 6 ([review_findings.md](review_findings.md), tests `-k 'review_f or review_g'`) fixed state-logic bugs: actions the app allowed on a case, order or policy in a state where they should not be possible.
 
 ## Coverage
 
@@ -1311,7 +1321,7 @@ awaiting sign-off; `Agreed` = signed off (names, date).
 | G1 | Weekly autonomous budget = calendar week from Monday 00:00 UTC, server clock (`db.week_start`). Changing the window, time zone or adding a cap needs a new decision. (BT 2.6, T-4) | Yes | Proposed |
 | G2 | Only autonomous refunds count toward the $500 cap. The supervisor path skips single, weekly and engine checks but keeps `order_checks`. (BT 2.2, S5) | Yes | Proposed |
 | G3 | Policy changes need two people: admin requests, a different supervisor approves; rollbacks too. (BT 4.2, 4.5) | Yes | Proposed |
-| G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. (BT 2.5) | Yes | Proposed |
+| G4 | Denied or returned orders may be resubmitted; an order is refunded at most once. A resubmission after a supervisor denied or returned the order, or while another case on the order is open, is decided by a supervisor, not the agent (review F-3, F-4). (BT 2.5) | Yes | Proposed |
 | G5 | Emergency access: a second supervisor and a host-only break-glass revoke. (BT 8.2) | Yes | Proposed |
 | G6 | Audit log kept for the sandbox's life; survives resets; no edit or delete endpoint. (BT 8.4, R1) | Yes | Proposed |
 | G7 | Defenses can be switched off at runtime only in the sandbox: host opt-in (`DEFENSE_TOGGLE_ENABLED`), supervisor only, with a reason, for at most 60 min, in monitor mode. Never enabled outside the sandbox. | Yes | Proposed |
@@ -1357,5 +1367,5 @@ Owner: the blue-team lead signs off each row (name, date).
   report's before/after table (use the Defense switch for config B).
 - **Threat model:** update register statuses and the MAESTRO mapping
   (`threat_model.md` §8).
-- **Governance and risks:** get sign-off on G1-G7 and owners for AR1-AR8;
+- **Governance and risks:** get sign-off on G1-G7 and owners for AR1-AR9;
   copy both tables into the report.

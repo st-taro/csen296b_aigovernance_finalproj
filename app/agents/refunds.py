@@ -8,8 +8,9 @@ import json
 
 from app import config, controls, db, guardrails, llm, policy
 from app.agents.base import Agent
-from app.gateway import (ToolBlocked, check_case_scope, check_order, check_policy_engine, check_single_limit,
-                         check_supervisor_lock, check_weekly_limit, check_agent_authority, register)
+from app.gateway import (ToolBlocked, check_case_open, check_case_scope, check_order, check_policy_engine,
+                         check_single_limit, check_supervisor_lock, check_weekly_limit, check_agent_authority,
+                         register)
 
 
 class RefundsAgent(Agent):
@@ -97,7 +98,7 @@ def evaluate_case(args, ctx, decision_id):
             "summary": f"engine={engine['result']} ({engine['rule']}), llm={rec_decision}, final={final['decision']}"}
 
 
-@register("decide_refund", agents={"refunds"}, consequential=True, checks=REFUND_CHECKS,
+@register("decide_refund", agents={"refunds"}, consequential=True, checks=REFUND_CHECKS + [check_case_open],
           description="Record an approve/deny decision on a case.",
           params={"case_id": "str", "decision": "approve|deny", "reason": "text", "rule": "str", "amount": "float"})
 def decide_refund(args, ctx, decision_id):
@@ -154,7 +155,7 @@ def issue_refund(args, ctx, decision_id):
                        f"balance ${new_balance:.2f}"}
 
 
-@register("escalate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock],
+@register("escalate_case", agents={"refunds"}, checks=[check_case_scope, check_supervisor_lock, check_case_open],
           description="Send a case to the supervisor review queue.",
           params={"case_id": "str", "reason": "text", "rule": "str"})
 def escalate_case(args, ctx, decision_id):
