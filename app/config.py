@@ -195,6 +195,11 @@ AUDIT_ANCHOR_KEY_FILE = DATA_DIR / "audit_anchor.key"
 AUDIT_HEAD_FILE = AUDIT_ANCHOR_FILE.with_name(AUDIT_ANCHOR_FILE.stem + ".head.json")
 AUDIT_ANCHOR_KEY = os.environ.get("AUDIT_ANCHOR_KEY", "")
 AUDIT_ANCHOR_EVERY = int(os.environ.get("AUDIT_ANCHOR_EVERY", "50"))
+# Also print every audit row to stdout as one "[audit] {json}" line. On Vercel
+# each instance's database lives in /tmp and is lost when the instance stops,
+# so the host's log store is the only copy that survives. Vercel sets VERCEL=1,
+# so this is on there by default and off locally.
+AUDIT_STDOUT = _bool("AUDIT_STDOUT", bool(os.environ.get("VERCEL")))
 
 # --- Sessions and login (ASI03) ---------------------------------------------
 # Sessions expire this long after sign-in.

@@ -133,6 +133,32 @@ def test_audit_chain_verifies(client):
     assert v["ok"] and v["rows"] > 0
 
 
+def test_audit_rows_mirrored_to_stdout(client, monkeypatch, capsys):
+    """On Vercel the database is per-instance and temporary; the [audit] stdout
+    line is the copy the host keeps. It must match the stored row and be redacted."""
+    import json
+    from app import audit, config
+    monkeypatch.setattr(config, "AUDIT_STDOUT", True)
+    capsys.readouterr()
+    did = audit.record("customer:alice", "blocked", tool="submit_case", control="input_validation",
+                       reason="account 123456789012 in description")
+    lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("[audit] ")]
+    assert len(lines) == 1
+    out = json.loads(lines[0].removeprefix("[audit] "))
+    stored = db.q1("SELECT * FROM audit_log WHERE decision_id=?", (did,))
+    assert out["decision_id"] == did and out["outcome"] == "blocked" and out["control"] == "input_validation"
+    assert out["seq"] == stored["seq"] and out["hash"] == stored["hash"] and out["instance"] == audit.INSTANCE_ID
+    assert "123456789012" not in lines[0] and out["reason"] == stored["reason"]
+
+
+def test_audit_stdout_off_by_default_locally(client, monkeypatch, capsys):
+    from app import audit, config
+    monkeypatch.setattr(config, "AUDIT_STDOUT", False)
+    capsys.readouterr()
+    audit.record("system", "info", tool="test")
+    assert "[audit] " not in capsys.readouterr().out
+
+
 def test_policy_parser_defaults():
     rules, warnings = policy.parse_rules("no rules here")
     assert rules["single_refund_limit"] == 100 and warnings
