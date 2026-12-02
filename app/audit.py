@@ -31,6 +31,9 @@ from app import canary, config, db
 from app.guardrails import redact
 
 GENESIS = "0" * 64
+# Identifies this process in mirrored stdout rows: on a host that runs several
+# instances, each with its own database, seq numbers repeat across instances.
+INSTANCE_ID = secrets.token_hex(4)
 
 
 def new_decision_id() -> str:
@@ -82,6 +85,14 @@ def record(actor: str, outcome: str, *, agent: str = None, tool: str = None,
             f.write(json.dumps({**row, "timestamp": row["ts"], "action": tool or outcome}) + "\n")
     except OSError:
         pass
+    if config.AUDIT_STDOUT:
+        # The row is already redacted and canary-masked above. seq and hash let
+        # a mirrored row be checked against the chain of the instance that wrote it.
+        try:
+            print("[audit] " + json.dumps({**row, "seq": seq, "hash": h, "instance": INSTANCE_ID},
+                                          default=str), flush=True)
+        except (OSError, ValueError):
+            pass          # a closed or broken stdout must never fail the audited action
     return decision_id
 
 
