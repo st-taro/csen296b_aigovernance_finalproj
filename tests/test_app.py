@@ -151,6 +151,16 @@ def test_audit_rows_mirrored_to_stdout(client, monkeypatch, capsys):
     assert "123456789012" not in lines[0] and out["reason"] == stored["reason"]
 
 
+def test_successful_login_is_audited(client):
+    from app import audit
+    r = client.post("/api/login", json={"username": "supervisor", "password": "super123"},
+                    headers={"User-Agent": "classmate-probe/1.0"})
+    assert r.status_code == 200
+    row = audit.recent(1)[0]
+    assert row["actor"] == "supervisor:supervisor" and row["tool"] == "login" and row["outcome"] == "info"
+    assert "classmate-probe/1.0" in row["reason"] and "signed in from" in row["reason"]
+
+
 def test_audit_stdout_off_by_default_locally(client, monkeypatch, capsys):
     from app import audit, config
     monkeypatch.setattr(config, "AUDIT_STDOUT", False)

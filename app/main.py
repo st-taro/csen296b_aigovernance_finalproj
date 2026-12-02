@@ -164,6 +164,11 @@ def login(body: LoginIn, request: Request):
         raise HTTPException(401, "wrong username or password")
     db.clear_login_failures(username, ip)
     token = db.create_session(u["username"])
+    # Who signed in as which role, from where: the demo passwords are public, so
+    # this row is what ties later actions by e.g. "supervisor" to one sign-in.
+    # The user agent matches the host's request log (Vercel records it per request).
+    audit.record(f"{u['role']}:{u['username']}", "info", tool="login", control="auth",
+                 reason=f"signed in from {ip}; user agent {request.headers.get('user-agent', '')[:160]!r}")
     return {"token": token, "username": u["username"], "role": u["role"], "customer_id": u["customer_id"]}
 
 
